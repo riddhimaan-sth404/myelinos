@@ -1,0 +1,18 @@
+[package]
+name = "myelin-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+myelin-types.workspace = true
+myelin-core.workspace = true
+myelin-identity.workspace = true
+myelin-resource.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+hex.workspace = true

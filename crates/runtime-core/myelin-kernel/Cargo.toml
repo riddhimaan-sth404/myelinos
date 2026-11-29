@@ -1,0 +1,17 @@
+[package]
+name = "myelin-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+myelin-types.workspace = true
+myelin-compiler.workspace = true
+myelin-capabilities.workspace = true
+myelin-audit.workspace = true
+myelin-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true

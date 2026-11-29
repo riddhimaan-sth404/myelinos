@@ -1,0 +1,12 @@
+[package]
+name = "myelin-architecture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+myelin-types.workspace = true
+myelin-policy.workspace = true
+myelin-resource.workspace = true
+serde.workspace = true

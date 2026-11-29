@@ -1,0 +1,54 @@
+//! Phase 9: Genome extraction and gated evolution (§17.12, §25, §51, INV-19).
+//! Candidates CANNOT mutate identity, security grants, or verification gates.
+
+use myelin_architecture::{Architecture, MemoryStrategy, PlannerStrategy};
+use myelin_types::{ErrorClass, MyelinError, MyelinResult};
+use myelin_verification::evaluate_promotion_gate;
+use serde::{Deserialize, Serialize};
+
+/// Explicitly evolvable subset of an Architecture (§17.12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Genome {
+    pub model_name: String,
+    pub planner: PlannerStrategy,
+    pub memory: MemoryStrategy,
+}
+
+impl Genome {
+    pub fn extract(arch: &Architecture) -> Self {
+        Self {
+            model_name: arch.model_name.clone(),
+            planner: arch.planner,
+            memory: arch.memory,
+        }
+    }
+
+    /// Apply evolvable genome fields to a candidate copy without altering security grants or identity (INV-19).
+    pub fn apply_to_candidate(&self, base: &Architecture) -> Architecture {
+        let mut candidate = base.clone();
+        candidate.model_name = self.model_name.clone();
+        candidate.planner = self.planner;
+        candidate.memory = self.memory;
+        candidate
+    }
+}
+
+/// Promote a candidate only if security boundaries are unchanged and verification gates pass (INV-19, INV-20).
+pub fn promote_candidate(
+    trusted_base: &Architecture,
+    candidate: &Architecture,
+    deterministic_checks_passed: bool,
+    llm_judge_approved: bool,
+) -> MyelinResult<Architecture> {
+    if candidate.required_capabilities != trusted_base.required_capabilities
+        || candidate.requested_tier != trusted_base.requested_tier
+    {
+        return Err(MyelinError::new(
+            ErrorClass::PromotionDenied,
+            "candidate evolution cannot alter security capabilities or requested tier",
+        ));
+    }
+
+    evaluate_promotion_gate(deterministic_checks_passed, llm_judge_approved)?;
+    Ok(candidate.clone())
+}

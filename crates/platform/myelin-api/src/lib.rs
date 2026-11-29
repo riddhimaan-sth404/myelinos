@@ -1,0 +1,183 @@
+//! Authenticated local IPC/API contracts (§8.4, §37, INV-03).
+
+#[cfg(target_os = "linux")]
+pub mod ipc_linux;
+
+use chrono::{DateTime, Utc};
+use myelin_backend::{BackendCapabilities, DomainSpec, ExecutionSpec, ObservedDomainState};
+use myelin_domain::{DomainRecord, ReconciliationOutcome};
+use myelin_identity::PeerCredentials;
+use myelin_policy::{CapabilityOp, CapabilityToken};
+use myelin_resource::ResourceMetrics;
+use myelin_types::{
+    ApiVersion, CommandId, CorrelationId, DomainId, ErrorClass, ExecutionId, MyelinError,
+    MyelinResult, ObjectGeneration, PrincipalId,
+};
+use serde::{Deserialize, Serialize};
+
+/// Typed platform operations; arbitrary shell strings are prohibited (§8.4, §33).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlatformOperation {
+    ProbeCapabilities,
+    CreateDomain {
+        spec: DomainSpec,
+    },
+    StartExecution {
+        domain_id: DomainId,
+        expected_generation: ObjectGeneration,
+        exec_spec: ExecutionSpec,
+    },
+    InspectDomain {
+        domain_id: DomainId,
+    },
+    SuspendDomain {
+        domain_id: DomainId,
+        expected_generation: ObjectGeneration,
+    },
+    ResumeDomain {
+        domain_id: DomainId,
+        expected_generation: ObjectGeneration,
+    },
+    DestroyDomain {
+        domain_id: DomainId,
+        expected_generation: Option<ObjectGeneration>,
+    },
+    ReconcileDomain {
+        domain_id: DomainId,
+    },
+    CollectMetrics {
+        domain_id: DomainId,
+    },
+    ListDomains,
+    QueryCommand {
+        idempotency_key: String,
+    },
+}
+
+impl PlatformOperation {
+    /// Map each operation to the required capability operation (§8.2, INV-04).
+    pub fn required_capability(&self) -> Option<CapabilityOp> {
+        match self {
+            Self::ProbeCapabilities | Self::ListDomains | Self::QueryCommand { .. } => None,
+            Self::CreateDomain { .. } => Some(CapabilityOp::DomainCreate),
+            Self::StartExecution { .. } => Some(CapabilityOp::DomainStart),
+            Self::InspectDomain { .. }
+            | Self::ReconcileDomain { .. }
+            | Self::CollectMetrics { .. } => Some(CapabilityOp::DomainInspect),
+            Self::SuspendDomain { .. } => Some(CapabilityOp::DomainSuspend),
+            Self::ResumeDomain { .. } => Some(CapabilityOp::DomainResume),
+            Self::DestroyDomain { .. } => Some(CapabilityOp::DomainDestroy),
+        }
+    }
+
+    pub fn target_domain(&self) -> Option<DomainId> {
+        match self {
+            Self::StartExecution { domain_id, .. }
+            | Self::InspectDomain { domain_id }
+            | Self::SuspendDomain { domain_id, .. }
+            | Self::ResumeDomain { domain_id, .. }
+            | Self::DestroyDomain { domain_id, .. }
+            | Self::ReconcileDomain { domain_id }
+            | Self::CollectMetrics { domain_id } => Some(*domain_id),
+            _ => None,
+        }
+    }
+
+    pub fn target_generation(&self) -> Option<ObjectGeneration> {
+        match self {
+            Self::StartExecution {
+                expected_generation,
+                ..
+            }
+            | Self::SuspendDomain {
+                expected_generation,
+                ..
+            }
+            | Self::ResumeDomain {
+                expected_generation,
+                ..
+            } => Some(*expected_generation),
+            Self::DestroyDomain {
+                expected_generation,
+                ..
+            } => *expected_generation,
+            _ => None,
+        }
+    }
+
+    pub fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateDomain { .. }
+                | Self::StartExecution { .. }
+                | Self::SuspendDomain { .. }
+                | Self::ResumeDomain { .. }
+                | Self::DestroyDomain { .. }
+                | Self::ReconcileDomain { .. }
+        )
+    }
+}
+
+/// Authenticated local IPC request envelope (§8.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiRequest {
+    pub schema_version: ApiVersion,
+    pub request_id: CommandId,
+    pub correlation_id: CorrelationId,
+    pub idempotency_key: Option<String>,
+    pub peer: PeerCredentials,
+    pub principal_id: PrincipalId,
+    pub execution_id: Option<ExecutionId>,
+    pub token: Option<CapabilityToken>,
+    pub operation: PlatformOperation,
+    pub deadline: Option<DateTime<Utc>>,
+    pub human_approved: bool,
+}
+
+impl ApiRequest {
+    /// Fail-closed validation of schema version, deadline, and OS peer liveness (§8.4, INV-03).
+    pub fn validate_envelope(&self) -> MyelinResult<()> {
+        if !self.schema_version.is_compatible_with(&ApiVersion::CURRENT) {
+            return Err(MyelinError::new(
+                ErrorClass::SchemaVersionUnsupported,
+                format!(
+                    "unsupported schema version {}; server supports {}",
+                    self.schema_version,
+                    ApiVersion::CURRENT
+                ),
+            )
+            .with_correlation(self.correlation_id));
+        }
+
+        if let Some(deadline) = self.deadline
+            && Utc::now() > deadline
+        {
+            return Err(MyelinError::new(
+                ErrorClass::DeadlineExceeded,
+                "request deadline exceeded before execution",
+            )
+            .with_correlation(self.correlation_id));
+        }
+
+        self.peer.validate_live()?;
+        Ok(())
+    }
+}
+
+/// Typed platform API response (§8.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApiResponse {
+    Capabilities(BackendCapabilities),
+    Domain(DomainRecord),
+    DomainObserved(ObservedDomainState),
+    Domains(Vec<DomainRecord>),
+    Reconciled {
+        domain: DomainRecord,
+        outcome: ReconciliationOutcome,
+    },
+    Metrics(ResourceMetrics),
+    CommandStatus {
+        command_id: CommandId,
+        status: String,
+    },
+}

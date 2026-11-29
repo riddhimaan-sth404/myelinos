@@ -1,0 +1,99 @@
+//! T2 Privileged Helper: narrow typed Linux operations accepting signed
+//! policy bundles from T1 only (§7.2, INV-02).
+
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use myelin_core::ContentDigest;
+use myelin_policy::SignedPolicyBundle;
+use myelin_types::{DomainId, ErrorClass, MyelinError, MyelinResult, PrivilegeTier};
+use serde::{Deserialize, Serialize};
+
+/// Fixed set of narrow typed operations exposed by T2 (§7.2).
+/// Generic shell strings and arbitrary command execution are prohibited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum T2Operation {
+    SetupNamespaces { domain_id: DomainId },
+    ConfigureCgroup { domain_id: DomainId },
+    ApplyNetworkPolicy { domain_id: DomainId },
+    TeardownDomain { domain_id: DomainId },
+}
+
+/// T2 Privileged Helper boundary (§7.2, INV-02).
+pub struct T2PrivilegedHelper {
+    t1_verifying_key: VerifyingKey,
+}
+
+impl T2PrivilegedHelper {
+    pub fn new(t1_verifying_key: VerifyingKey) -> Self {
+        Self { t1_verifying_key }
+    }
+
+    /// Execute a narrow typed operation.
+    /// Rejects any caller outside T1 (e.g., T0 `myelind`, a Domain, or an agent) and
+    /// rejects unsigned or tampered policy bundles (INV-02).
+    pub fn execute_typed_op(
+        &self,
+        caller_tier: PrivilegeTier,
+        bundle: &SignedPolicyBundle,
+        op: T2Operation,
+    ) -> MyelinResult<()> {
+        if caller_tier != PrivilegeTier::T1 {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                format!(
+                    "T2 privileged helper rejects direct caller from tier {caller_tier:?}; only T1 signed bundles are accepted"
+                ),
+            ));
+        }
+
+        // Verify signed policy bundle from T1
+        let preimage = (
+            bundle.domain_id,
+            bundle.domain_generation,
+            bundle.policy_generation,
+            bundle.global_epoch,
+            bundle.domain_epoch,
+            bundle.requested_tier,
+            &bundle.budget,
+            bundle.allow_network_egress,
+            bundle.key_protection,
+            &bundle.control_expectations,
+        );
+        let recomputed_digest = ContentDigest::of_canonical(&preimage)?;
+        if recomputed_digest != bundle.bundle_digest {
+            return Err(MyelinError::new(
+                ErrorClass::ArtifactIntegrityFailed,
+                "T2 rejected policy bundle: digest mismatch",
+            ));
+        }
+
+        let sig_bytes = hex::decode(&bundle.signature_hex).map_err(|_| {
+            MyelinError::new(ErrorClass::Unauthorized, "invalid bundle signature hex")
+        })?;
+        let sig = Signature::from_slice(&sig_bytes).map_err(|_| {
+            MyelinError::new(ErrorClass::Unauthorized, "malformed bundle signature")
+        })?;
+        self.t1_verifying_key
+            .verify(bundle.bundle_digest.as_hex().as_bytes(), &sig)
+            .map_err(|_| {
+                MyelinError::new(
+                    ErrorClass::Unauthorized,
+                    "T2 rejected policy bundle: invalid T1 signature",
+                )
+            })?;
+
+        let op_domain = match op {
+            T2Operation::SetupNamespaces { domain_id }
+            | T2Operation::ConfigureCgroup { domain_id }
+            | T2Operation::ApplyNetworkPolicy { domain_id }
+            | T2Operation::TeardownDomain { domain_id } => domain_id,
+        };
+        if op_domain != bundle.domain_id {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                "T2 operation domain does not match signed policy bundle",
+            ));
+        }
+
+        Ok(())
+    }
+}

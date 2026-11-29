@@ -1,0 +1,14 @@
+[package]
+name = "myelin-privileged-helpers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+myelin-types.workspace = true
+myelin-core.workspace = true
+myelin-policy.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+serde.workspace = true

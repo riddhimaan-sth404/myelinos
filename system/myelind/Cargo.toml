@@ -1,0 +1,22 @@
+[package]
+name = "myelind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+myelin-types.workspace = true
+myelin-core.workspace = true
+myelin-identity.workspace = true
+myelin-audit.workspace = true
+myelin-policy.workspace = true
+myelin-backend.workspace = true
+myelin-domain.workspace = true
+myelin-resource.workspace = true
+myelin-store.workspace = true
+myelin-api.workspace = true
+myelin-privileged-helpers.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

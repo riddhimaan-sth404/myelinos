@@ -1,0 +1,152 @@
+[workspace]
+resolver = "2"
+members = [
+    # Foundational (§31)
+    "crates/foundational/myelin-types",
+    "crates/foundational/myelin-core",
+    "crates/foundational/myelin-identity",
+
+    # Platform (§31)
+    "crates/platform/myelin-audit",
+    "crates/platform/myelin-policy",
+    "crates/platform/myelin-backend",
+    "crates/platform/myelin-domain",
+    "crates/platform/myelin-resource",
+    "crates/platform/myelin-store",
+    "crates/platform/myelin-api",
+    "crates/platform/myelin-workspace",
+    "crates/platform/myelin-artifact",
+    "crates/platform/myelin-package",
+    "crates/platform/myelin-state",
+    "crates/platform/myelin-generation",
+    "crates/platform/myelin-transaction",
+    "crates/platform/myelin-recovery",
+
+    # Runtime Core (§31, Phase 6)
+    "crates/runtime-core/myelin-architecture",
+    "crates/runtime-core/myelin-compiler",
+    "crates/runtime-core/myelin-capabilities",
+    "crates/runtime-core/myelin-spawn",
+    "crates/runtime-core/myelin-kernel",
+
+    # Intelligence (§31, Phase 7)
+    "crates/intelligence/myelin-llm",
+    "crates/intelligence/myelin-context",
+    "crates/intelligence/myelin-memory",
+    "crates/intelligence/myelin-semantic",
+    "crates/intelligence/myelin-web",
+    "crates/intelligence/myelin-tools",
+    "crates/intelligence/myelin-transport",
+    "crates/intelligence/myelin-harness",
+
+    # Verification, Delegation & Evolution (§31, Phases 8-9)
+    "crates/verification-evolution/myelin-org",
+    "crates/verification-evolution/myelin-evidence",
+    "crates/verification-evolution/myelin-critique",
+    "crates/verification-evolution/myelin-reputation",
+    "crates/verification-evolution/myelin-verification",
+    "crates/verification-evolution/myelin-evaluation",
+    "crates/verification-evolution/myelin-counterfactual",
+    "crates/verification-evolution/myelin-experiment",
+    "crates/verification-evolution/myelin-evolution",
+
+    # Desktop & Release/Build (§31, Phases 10-12)
+    "desktop/myelin-desktop",
+    "build/myelin-release",
+
+    # System (§31)
+    "system/myelind",
+    "system/privileged-helpers",
+    "system/linux-backend",
+
+    # CLI (§31)
+    "cli/myelin-cli",
+
+    # Integration & Invariant Tests (§31, §35, §56)
+    "tests/invariants",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/riddhimaan-sth404/myelinos"
+rust-version = "1.98"
+
+[workspace.dependencies]
+# Serialization & Schema
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Cryptography & Hashing (SHA-256, HMAC/Ed25519 for capability tokens & audit chains)
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
+
+# Identifiers & Time
+uuid = { version = "1.11", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Storage (SQLite with WAL, bundled for reproducible builds)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Async & CLI & Errors
+tokio = { version = "1.43", features = ["full"] }
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Testing
+proptest = "1.6"
+
+# Linux syscalls (SO_PEERCRED, pidfd, unshare)
+libc = "0.2"
+
+# Internal workspace crates
+myelin-types = { path = "crates/foundational/myelin-types" }
+myelin-core = { path = "crates/foundational/myelin-core" }
+myelin-identity = { path = "crates/foundational/myelin-identity" }
+myelin-audit = { path = "crates/platform/myelin-audit" }
+myelin-policy = { path = "crates/platform/myelin-policy" }
+myelin-backend = { path = "crates/platform/myelin-backend" }
+myelin-domain = { path = "crates/platform/myelin-domain" }
+myelin-resource = { path = "crates/platform/myelin-resource" }
+myelin-store = { path = "crates/platform/myelin-store" }
+myelin-api = { path = "crates/platform/myelin-api" }
+myelin-workspace = { path = "crates/platform/myelin-workspace" }
+myelin-artifact = { path = "crates/platform/myelin-artifact" }
+myelin-package = { path = "crates/platform/myelin-package" }
+myelin-state = { path = "crates/platform/myelin-state" }
+myelin-generation = { path = "crates/platform/myelin-generation" }
+myelin-transaction = { path = "crates/platform/myelin-transaction" }
+myelin-recovery = { path = "crates/platform/myelin-recovery" }
+myelin-architecture = { path = "crates/runtime-core/myelin-architecture" }
+myelin-compiler = { path = "crates/runtime-core/myelin-compiler" }
+myelin-capabilities = { path = "crates/runtime-core/myelin-capabilities" }
+myelin-spawn = { path = "crates/runtime-core/myelin-spawn" }
+myelin-kernel = { path = "crates/runtime-core/myelin-kernel" }
+myelin-llm = { path = "crates/intelligence/myelin-llm" }
+myelin-context = { path = "crates/intelligence/myelin-context" }
+myelin-memory = { path = "crates/intelligence/myelin-memory" }
+myelin-semantic = { path = "crates/intelligence/myelin-semantic" }
+myelin-web = { path = "crates/intelligence/myelin-web" }
+myelin-tools = { path = "crates/intelligence/myelin-tools" }
+myelin-transport = { path = "crates/intelligence/myelin-transport" }
+myelin-harness = { path = "crates/intelligence/myelin-harness" }
+myelin-org = { path = "crates/verification-evolution/myelin-org" }
+myelin-evidence = { path = "crates/verification-evolution/myelin-evidence" }
+myelin-critique = { path = "crates/verification-evolution/myelin-critique" }
+myelin-reputation = { path = "crates/verification-evolution/myelin-reputation" }
+myelin-verification = { path = "crates/verification-evolution/myelin-verification" }
+myelin-evaluation = { path = "crates/verification-evolution/myelin-evaluation" }
+myelin-counterfactual = { path = "crates/verification-evolution/myelin-counterfactual" }
+myelin-experiment = { path = "crates/verification-evolution/myelin-experiment" }
+myelin-evolution = { path = "crates/verification-evolution/myelin-evolution" }
+myelin-desktop = { path = "desktop/myelin-desktop" }
+myelin-release = { path = "build/myelin-release" }
+myelin-linux-backend = { path = "system/linux-backend" }
+myelin-privileged-helpers = { path = "system/privileged-helpers" }
+myelind = { path = "system/myelind" }

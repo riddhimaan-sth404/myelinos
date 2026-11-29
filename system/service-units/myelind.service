@@ -1,0 +1,17 @@
+[Unit]
+Description=MyelinOS T0 Orchestrator Daemon (myelind)
+After=network-online.target myelin-t1-policy.service
+Requires=myelin-t1-policy.service
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/myelind
+User=myelin-t0
+Group=myelin-t0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
