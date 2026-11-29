@@ -1,0 +1,41 @@
+# MyelinOS Linux From Scratch (LFS) Base Bootstrap Manifest (§36.1, §41.1)
+[distro]
+id = "myelinos"
+name = "MyelinOS"
+version = "0.1.0-alpha.0"
+target_arch = "x86_64-unknown-linux-gnu"
+init_system = "systemd"
+
+[kernel]
+min_version = "6.1"
+recommended_version = "6.12"
+required_configs = [
+    "CONFIG_NAMESPACES",
+    "CONFIG_USER_NS",
+    "CONFIG_PID_NS",
+    "CONFIG_NET_NS",
+    "CONFIG_IPC_NS",
+    "CONFIG_UTS_NS",
+    "CONFIG_CGROUPS",
+    "CONFIG_MEMCG",
+    "CONFIG_CGROUP_PIDS",
+    "CONFIG_SECCOMP",
+    "CONFIG_SECURITY_LANDLOCK",
+    "CONFIG_NF_TABLES",
+    "CONFIG_BTRFS_FS",
+    "CONFIG_OVERLAY_FS",
+]
+
+[toolchain]
+binutils = "2.43.1"
+gcc = "14.2.0"
+glibc = "2.40"
+rust = "1.98.1"
+
+[base_system]
+systemd = "256.7"
+util_linux = "2.40.2"
+iproute2 = "6.11.0"
+nftables = "1.1.1"
+btrfs_progs = "6.11"
+ca_certificates = "20240203"

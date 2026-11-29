@@ -1137,6 +1137,7 @@ dependencies = [
  "myelin-core",
  "myelin-domain",
  "myelin-identity",
+ "myelin-linux-backend",
  "myelin-policy",
  "myelin-privileged-helpers",
  "myelin-resource",

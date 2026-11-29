@@ -78,7 +78,16 @@ cargo run -q -p myelin-cli -- probe
 
 # Inspect platform status as JSON
 cargo run -q -p myelin-cli -- status --json
+
+# Assemble and verify the MyelinOS base rootfs + SHA-256 SBOM (Linux / WSL2)
+./build/images/build-rootfs.sh /tmp/myelinos-rootfs
 ```
+
+### LFS Base Bootstrap & Installer
+- **LFS Manifest & Bootstrap:** [build/bootstrap/lfs-manifest.toml](build/bootstrap/lfs-manifest.toml) and [build/bootstrap/build-lfs-base.sh](build/bootstrap/build-lfs-base.sh)
+- **Package Closure:** [build/packages/base-packages.json](build/packages/base-packages.json)
+- **Rootfs Assembler:** [build/images/build-rootfs.sh](build/images/build-rootfs.sh)
+- **Disk Installer:** [build/installer/myelin-install.sh](build/installer/myelin-install.sh)
 
 > **Note:** On non-Linux hosts (such as Windows), `myelin-linux-backend` probes honestly and reports Linux kernel isolation controls as `Unsupported` per `INV-11` and `INV-22`. Run inside Linux or WSL2 to exercise `SO_PEERCRED` + `pidfd_open(2)` live peer identity and Linux capability probing.
 

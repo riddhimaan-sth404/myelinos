@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "myelin-t2-helper"
+path = "src/main.rs"
+
 [dependencies]
 myelin-types.workspace = true
 myelin-core.workspace = true
