@@ -4,8 +4,8 @@ This document records the 10 mandatory Phase 0 decisions from **§59** of the My
 
 | # | Decision Area | Selected Baseline | Rationale & Authority Rule |
 | :--- | :--- | :--- | :--- |
-| 1 | **Base distribution** | Existing Linux host (Ubuntu/Debian/Arch/NixOS) for Phase 1–2; **NixOS** selected as primary target for Phase 11+ native image | Declarative, content-addressed system closures and atomic generations align with §5.8 & §13.4. |
-| 2 | **Package/environment technology** | **Nix** behind `myelin-package` / `myelin-artifact` interfaces | Single package authority; project profiles never mutate host state (§13.2). |
+| 1 | **Base distribution** | Existing Linux host (Ubuntu/Debian/Arch/NixOS) for Phase 1–2; **x86-64 Linux From Scratch with systemd** selected for the native image | The pinned LFS book defines the base package build. Myelin generation publication and rollback still require implementation. |
+| 2 | **Package/environment technology** | Project-scoped environments behind `myelin-package` / `myelin-artifact` interfaces | LFS owns the host base. A project package resolver remains to be integrated (§13.2). |
 | 3 | **Filesystem and snapshot backend** | **btrfs** (with copy-on-write subvolumes) + **OverlayFS** fallback; logical quota tracking verified independently | §34 forbids relying on btrfs qgroups alone until overhead/accuracy are measured. |
 | 4 | **IPC/API transport & schema format** | **Unix domain sockets** (`SO_PEERCRED` + `pidfd` on Linux) with **versioned JSON/CBOR typed envelopes** (migrating to Cap'n Proto/Protobuf at API freeze) | Supports OS-backed live peer identity, request IDs, deadlines, cancellation, and idempotency keys (§8.4). |
 | 5 | **Initial service process layout** | Three strict privilege tiers from Prototype 1: **T0** (`myelind`, CLI, runtime), **T1** (`myelin-policy` signer), **T2** (`myelin-t2-helper` narrow privileged helper) | Enforces §7.2 and INV-02: no single process holds both request-handling and host-enforcement authority. |

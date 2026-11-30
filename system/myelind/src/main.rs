@@ -1,28 +1,47 @@
-//! `myelind` system daemon binary (T0 orchestrator, §7.2–§7.3).
+//! Local read-only platform status endpoint.
 
-use std::env;
+use std::error::Error;
 
 use myelin_backend::DomainBackend;
 use myelin_linux_backend::LinuxDomainBackend;
-use myelin_store::PlatformStore;
-use myelind::MyelinDaemon;
 
-fn main() {
-    let db_path = env::var("MYELIN_DB_PATH").unwrap_or_else(|_| "/var/lib/myelin/platform.db".into());
-    let check_only = env::args().any(|a| a == "--check");
-
+fn main() -> Result<(), Box<dyn Error>> {
     let backend = LinuxDomainBackend::new();
-    let caps = backend.probe_capabilities().expect("probe failed");
-
-    if check_only {
-        println!(
-            "myelind check ok: backend={} namespaces={:?} cgroups_v2={:?}",
-            caps.backend_name, caps.namespaces, caps.cgroups_v2
-        );
-        return;
+    if std::env::args().any(|a| a == "--check") {
+        println!("myelind check ok: {}", backend.probe_capabilities()?.backend_name);
+        return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    return serve(backend);
+    #[cfg(not(target_os = "linux"))]
+    Err("myelind requires Linux".into())
+}
 
-    let store = PlatformStore::open(&db_path).expect("failed to open platform SQLite WAL store");
-    let _daemon = MyelinDaemon::new(backend, store).expect("failed to initialize myelind");
-    println!("myelind initialized (backend={}, db={db_path})", caps.backend_name);
+#[cfg(target_os = "linux")]
+fn serve(backend: LinuxDomainBackend) -> Result<(), Box<dyn Error>> {
+    use std::fs::{Permissions, set_permissions};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use std::time::Duration;
+    use myelin_api::{DaemonStatus, diagnostics_socket, ipc_linux::extract_live_peer_credentials};
+
+    let path = diagnostics_socket();
+    let listener = UnixListener::bind(&path)?;
+    // Public system diagnostics. The containing directory is service-owned.
+    set_permissions(&path, Permissions::from_mode(0o666))?;
+    for connection in listener.incoming() {
+        let stream = connection?;
+        let peer = match extract_live_peer_credentials(&stream) {
+            Ok(peer) if peer.validate_live().is_ok() => peer,
+            _ => continue,
+        };
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let report = DaemonStatus {
+            api_version: myelin_types::ApiVersion::CURRENT,
+            peer_uid: peer.uid,
+            backend: backend.probe_capabilities()?,
+        };
+        // Client disconnects have no effect on other clients.
+        let _ = serde_json::to_writer(stream, &report);
+    }
+    Ok(())
 }

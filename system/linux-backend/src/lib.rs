@@ -4,10 +4,6 @@
 //! (e.g. Windows development builds) honestly reports `Unsupported` rather than
 //! simulating enforcement.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
-use chrono::Utc;
 use myelin_backend::{
     BackendCapabilities, CanaryReport, DomainBackend, DomainSpec, ExecutionSpec,
     ObservedDomainState,
@@ -19,15 +15,11 @@ use myelin_types::{
 };
 
 #[derive(Debug, Clone)]
-pub struct LinuxDomainBackend {
-    domains: Arc<Mutex<HashMap<DomainId, ObjectGeneration>>>,
-}
+pub struct LinuxDomainBackend;
 
 impl LinuxDomainBackend {
     pub fn new() -> Self {
-        Self {
-            domains: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self
     }
 
     #[cfg(target_os = "linux")]
@@ -38,25 +30,25 @@ impl LinuxDomainBackend {
             && Path::new("/proc/self/ns/mnt").exists()
             && Path::new("/proc/self/ns/pid").exists()
         {
-            ControlEnforcement::Enforced
+            ControlEnforcement::Degraded
         } else {
             ControlEnforcement::Unsupported
         };
 
         let cgroups_v2 = if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
-            ControlEnforcement::Enforced
+            ControlEnforcement::Degraded
         } else {
             ControlEnforcement::Unsupported
         };
 
         let seccomp = match std::fs::read_to_string("/proc/self/status") {
-            Ok(s) if s.contains("Seccomp:") => ControlEnforcement::Enforced,
+            Ok(s) if s.contains("Seccomp:") => ControlEnforcement::Degraded,
             _ => ControlEnforcement::Unsupported,
         };
 
         let landlock = if Path::new("/sys/kernel/security/lsm").exists() {
             match std::fs::read_to_string("/sys/kernel/security/lsm") {
-                Ok(lsm) if lsm.contains("landlock") => ControlEnforcement::Enforced,
+                Ok(lsm) if lsm.contains("landlock") => ControlEnforcement::Degraded,
                 _ => ControlEnforcement::Unsupported,
             }
         } else {
@@ -77,8 +69,8 @@ impl LinuxDomainBackend {
             landlock,
             netns_egress_proxy,
             rootless: namespaces,
-            pidfd: ControlEnforcement::Enforced,
-            supports_freeze: cgroups_v2 == ControlEnforcement::Enforced,
+            pidfd: ControlEnforcement::Unsupported,
+            supports_freeze: false,
         }
     }
 
@@ -112,111 +104,68 @@ impl DomainBackend for LinuxDomainBackend {
 
     fn create_domain(
         &self,
-        domain_id: DomainId,
-        spec: &DomainSpec,
-        generation: ObjectGeneration,
+        _id: DomainId,
+        _spec: &DomainSpec,
+        _generation: ObjectGeneration,
     ) -> MyelinResult<ObservedDomainState> {
-        let caps = self.probe_capabilities()?;
-        caps.satisfies_tier(spec.requested_tier, spec.allow_degraded)?;
-        self.domains.lock().unwrap().insert(domain_id, generation);
-        Ok(ObservedDomainState {
-            domain_id,
-            generation,
-            exists: true,
-            running: false,
-            frozen: false,
-            active_pids: 0,
-            effective_controls: caps,
-            residuals: Vec::new(),
-        })
+        unavailable()
     }
 
-    fn prepare_domain(&self, domain_id: DomainId) -> MyelinResult<CanaryReport> {
-        let caps = self.probe_capabilities()?;
-        let ok = caps.namespaces == ControlEnforcement::Enforced;
-        Ok(CanaryReport {
-            canary_version: "linux-canary-v0.1".into(),
-            domain_id,
-            host_path_denied: ok,
-            network_loopback_denied: caps.netns_egress_proxy == ControlEnforcement::Enforced,
-            privilege_escalation_denied: ok,
-            readonly_mount_write_denied: ok,
-            passed: ok,
-            details: if ok {
-                "Linux namespace/mount canary verified".into()
-            } else {
-                "Linux namespace isolation unavailable on this host".into()
-            },
-        })
+    fn prepare_domain(&self, _id: DomainId) -> MyelinResult<CanaryReport> {
+        unavailable()
     }
 
-    fn start_execution(&self, domain_id: DomainId, _exec_spec: &ExecutionSpec) -> MyelinResult<()> {
-        if !self.domains.lock().unwrap().contains_key(&domain_id) {
-            return Err(MyelinError::new(
-                ErrorClass::ObjectNotFound,
-                "domain not provisioned in linux backend",
-            ));
-        }
-        Ok(())
+    fn start_execution(&self, _id: DomainId, _spec: &ExecutionSpec) -> MyelinResult<()> {
+        unavailable()
     }
 
-    fn inspect_domain(&self, domain_id: DomainId) -> MyelinResult<ObservedDomainState> {
-        let caps = self.probe_capabilities()?;
-        let generation = self.domains.lock().unwrap().get(&domain_id).copied();
-        Ok(ObservedDomainState {
-            domain_id,
-            generation: generation.unwrap_or(ObjectGeneration::INITIAL),
-            exists: generation.is_some(),
-            running: false,
-            frozen: false,
-            active_pids: 0,
-            effective_controls: caps,
-            residuals: Vec::new(),
-        })
+    fn inspect_domain(&self, _id: DomainId) -> MyelinResult<ObservedDomainState> {
+        unavailable()
     }
 
-    fn freeze_domain(&self, _domain_id: DomainId) -> MyelinResult<()> {
-        let caps = self.probe_capabilities()?;
-        if !caps.supports_freeze {
-            return Err(MyelinError::new(
-                ErrorClass::UnsupportedBackendCapability,
-                "cgroups v2 freezer unavailable",
-            ));
-        }
-        Ok(())
+    fn freeze_domain(&self, _id: DomainId) -> MyelinResult<()> {
+        unavailable()
     }
 
-    fn resume_domain(&self, _domain_id: DomainId) -> MyelinResult<()> {
-        let caps = self.probe_capabilities()?;
-        if !caps.supports_freeze {
-            return Err(MyelinError::new(
-                ErrorClass::UnsupportedBackendCapability,
-                "cgroups v2 freezer unavailable",
-            ));
-        }
-        Ok(())
+    fn resume_domain(&self, _id: DomainId) -> MyelinResult<()> {
+        unavailable()
     }
 
-    fn terminate_execution(
-        &self,
-        _domain_id: DomainId,
-        _execution_id: ExecutionId,
-    ) -> MyelinResult<()> {
-        Ok(())
+    fn terminate_execution(&self, _id: DomainId, _execution: ExecutionId) -> MyelinResult<()> {
+        unavailable()
     }
 
-    fn destroy_domain(&self, domain_id: DomainId) -> MyelinResult<Vec<String>> {
-        self.domains.lock().unwrap().remove(&domain_id);
-        Ok(Vec::new())
+    fn destroy_domain(&self, _id: DomainId) -> MyelinResult<Vec<String>> {
+        unavailable()
     }
 
-    fn collect_metrics(&self, domain_id: DomainId) -> MyelinResult<ResourceMetrics> {
-        Ok(ResourceMetrics {
-            domain_id,
-            sampled_at: Utc::now(),
-            cpu_usage_us: 0,
-            memory_current_bytes: 0,
-            pids_current: 0,
-        })
+    fn collect_metrics(&self, _id: DomainId) -> MyelinResult<ResourceMetrics> {
+        unavailable()
+    }
+}
+
+fn unavailable<T>() -> MyelinResult<T> {
+    Err(MyelinError::new(
+        ErrorClass::UnsupportedBackendCapability,
+        "Linux Domain provisioning and supervision are unavailable in this build",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_discovery_cannot_attest_domain_enforcement() {
+        let backend = LinuxDomainBackend::new();
+        let capabilities = backend.probe_capabilities().unwrap();
+        assert!(
+            capabilities
+                .as_control_list()
+                .iter()
+                .all(|(_, value)| *value != ControlEnforcement::Enforced)
+        );
+        assert!(!capabilities.supports_freeze);
+        assert!(backend.prepare_domain(DomainId::new()).is_err());
     }
 }

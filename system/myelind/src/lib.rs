@@ -56,21 +56,10 @@ impl<B: DomainBackend> MyelinDaemon<B> {
 
     /// Execute a typed, authenticated platform API request (§8.4).
     pub fn handle_request(&mut self, req: ApiRequest) -> MyelinResult<ApiResponse> {
-        // 1. Validate envelope (schema version, deadline, OS-backed live peer identity).
+        // Validate envelope (schema version, deadline, OS-backed live peer identity).
         req.validate_envelope()?;
 
-        // 2. Idempotency deduplication for retryable mutations (§8.4).
-        if let Some(ref key) = req.idempotency_key
-            && let Some(existing) = self.store.find_command_by_idempotency(key)?
-            && let Some(resp_json) = existing.response_json
-        {
-            let cached: ApiResponse = serde_json::from_str(&resp_json).map_err(|e| {
-                MyelinError::new(ErrorClass::InvalidInput, format!("cached response error: {e}"))
-            })?;
-            return Ok(cached);
-        }
-
-        // 3. Authenticate principal against OS peer credentials (INV-03).
+        // Authenticate principal against OS peer credentials (INV-03).
         let principal = self.principals.get(&req.principal_id).ok_or_else(|| {
             MyelinError::new(ErrorClass::Unauthenticated, "unknown principal")
                 .with_correlation(req.correlation_id)
@@ -81,7 +70,7 @@ impl<B: DomainBackend> MyelinDaemon<B> {
             req.execution_id,
         )?;
 
-        // 4. Admission-time authorization (INV-04).
+        // Admission-time authorization (INV-04).
         if let Some(required_op) = req.operation.required_capability() {
             if let Err(err) = self.authorize_op(&auth, &req, required_op) {
                 let deny_evt = self.audit.append(
@@ -99,29 +88,39 @@ impl<B: DomainBackend> MyelinDaemon<B> {
             }
         }
 
-        // 5. Commit-time revalidation for mutating operations (INV-04).
+        // A cached response discloses the result of an authorized operation. Check
+        // the caller's current grant before reserving a key or returning a receipt.
+        let Some(key) = &req.idempotency_key else {
+            return self.authorize_and_dispatch(&auth, &req);
+        };
+        let digest = myelin_core::ContentDigest::of_canonical(&req.operation)?;
+        if let Some(receipt) = self.store.reserve_command(
+            req.request_id, auth.principal_id, auth.execution_id, key, digest.as_hex(),
+        )? {
+            if let Some(json) = receipt.response_json {
+                return serde_json::from_str::<MyelinResult<ApiResponse>>(&json)
+                    .map_err(|e| MyelinError::new(ErrorClass::RecoveryRequired, e.to_string()))?;
+            }
+            return Ok(ApiResponse::CommandStatus {
+                command_id: receipt.command_id, status: receipt.status,
+            });
+        }
+        let result = self.authorize_and_dispatch(&auth, &req);
+        let json = serde_json::to_string(&result)
+            .map_err(|e| MyelinError::new(ErrorClass::RecoveryRequired, e.to_string()))?;
+        self.store.finish_command(req.request_id, result.is_ok(), &json)?;
+        result
+    }
+
+    fn authorize_and_dispatch(&mut self, auth: &AuthenticationContext, req: &ApiRequest) -> MyelinResult<ApiResponse> {
+        // A database lock wait may have consumed the deadline or token lifetime.
+        req.validate_envelope()?;
         if req.operation.is_mutating()
             && let Some(required_op) = req.operation.required_capability()
         {
-            self.authorize_op(&auth, &req, required_op)?;
+            self.authorize_op(auth, req, required_op)?;
         }
-
-        // 6. Execute operation and commit state + audit event atomically (§15.3, INV-13).
-        let response = self.dispatch_operation(&req)?;
-
-        if let Some(ref key) = req.idempotency_key {
-            let resp_json = serde_json::to_string(&response).map_err(|e| {
-                MyelinError::new(ErrorClass::InvalidInput, e.to_string())
-            })?;
-            self.store.save_command_result(
-                req.request_id,
-                key,
-                "Committed",
-                Some(&resp_json),
-            )?;
-        }
-
-        Ok(response)
+        self.dispatch_operation(req)
     }
 
     fn authorize_op(
@@ -144,7 +143,7 @@ impl<B: DomainBackend> MyelinDaemon<B> {
             required_op,
             req.operation.target_domain(),
             req.operation.target_generation(),
-            req.human_approved,
+            false, // A caller flag is not an independently verified approval receipt.
         )
     }
 
@@ -309,13 +308,13 @@ impl<B: DomainBackend> MyelinDaemon<B> {
                 Ok(ApiResponse::Metrics(metrics))
             }
             PlatformOperation::ListDomains => {
-                let list = self.domains.list().into_iter().cloned().collect();
+                let list = self.domains.list().into_iter().filter(|d| d.spec.owner == req.principal_id).cloned().collect();
                 Ok(ApiResponse::Domains(list))
             }
             PlatformOperation::QueryCommand { idempotency_key } => {
                 let rec = self
                     .store
-                    .find_command_by_idempotency(idempotency_key)?
+                    .find_command_by_idempotency(req.principal_id, req.execution_id, idempotency_key)?
                     .ok_or_else(|| {
                         MyelinError::new(ErrorClass::ObjectNotFound, "command not found")
                     })?;

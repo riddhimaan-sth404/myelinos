@@ -1,4 +1,3 @@
-# MyelinOS Linux From Scratch (LFS) Base Bootstrap Manifest (§36.1, §41.1)
 [distro]
 id = "myelinos"
 name = "MyelinOS"
@@ -6,36 +5,28 @@ version = "0.1.0-alpha.0"
 target_arch = "x86_64-unknown-linux-gnu"
 init_system = "systemd"
 
+[bootstrap]
+book = "LFS 13.1 systemd"
+book_revision = "2e45031d5a2c1fe9e77239667f70631580eebfc3"
+jhalfs_revision = "a13fd9828b8c28d02dfde824a441cd7dd3a1643d"
+
 [kernel]
-min_version = "6.1"
-recommended_version = "6.12"
+version = "7.1.8"
+archive_sha256 = "ff01dcb449279d5b4cfccdb01fee639cf5ff1803f1749a77844dd33915422c49"
 required_configs = [
-    "CONFIG_NAMESPACES",
-    "CONFIG_USER_NS",
-    "CONFIG_PID_NS",
-    "CONFIG_NET_NS",
-    "CONFIG_IPC_NS",
-    "CONFIG_UTS_NS",
-    "CONFIG_CGROUPS",
-    "CONFIG_MEMCG",
-    "CONFIG_CGROUP_PIDS",
-    "CONFIG_SECCOMP",
-    "CONFIG_SECURITY_LANDLOCK",
-    "CONFIG_NF_TABLES",
-    "CONFIG_BTRFS_FS",
-    "CONFIG_OVERLAY_FS",
+    "VIRTIO", "VIRTIO_PCI", "VIRTIO_BLK", "EXT4_FS", "DEVTMPFS",
+    "DEVTMPFS_MOUNT", "CGROUPS", "MEMCG", "CGROUP_PIDS", "NAMESPACES",
+    "USER_NS", "PID_NS", "NET_NS", "IPC_NS", "UTS_NS", "SECCOMP",
+    "SECURITY", "SECURITY_LANDLOCK", "NF_TABLES", "BTRFS_FS", "OVERLAY_FS",
 ]
 
 [toolchain]
-binutils = "2.43.1"
-gcc = "14.2.0"
-glibc = "2.40"
+binutils = "2.47"
+gcc = "16.2.0"
+glibc = "2.44"
 rust = "1.98.1"
 
 [base_system]
-systemd = "256.7"
-util_linux = "2.40.2"
-iproute2 = "6.11.0"
-nftables = "1.1.1"
-btrfs_progs = "6.11"
-ca_certificates = "20240203"
+systemd = "261.2"
+util_linux = "2.42.2"
+iproute2 = "7.1.0"

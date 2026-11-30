@@ -5,7 +5,7 @@ ConditionPathExists=!/var/lib/myelin/boot-capabilities.json
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c '/usr/bin/myelin probe --json > /var/lib/myelin/boot-capabilities.json'
+ExecStart=/bin/sh -c '/usr/bin/myelin probe --json > /var/lib/myelin/boot-capabilities.tmp && mv /var/lib/myelin/boot-capabilities.tmp /var/lib/myelin/boot-capabilities.json'
 RemainAfterExit=yes
 
 [Install]

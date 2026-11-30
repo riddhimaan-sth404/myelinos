@@ -4,7 +4,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use myelin_core::ContentDigest;
 use myelin_identity::AuthenticationContext;
 use myelin_resource::ResourceBudget;
@@ -12,7 +14,7 @@ use myelin_types::{
     ControlEnforcement, DomainId, ErrorClass, GrantId, MyelinError, MyelinResult,
     ObjectGeneration, PrincipalId, RevocationEpoch, SecurityTier, TrustClass,
 };
-use rand::rngs::OsRng;
+use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 
 /// Explicitly typed capability operations (§10, §12.2).
@@ -70,8 +72,8 @@ pub struct CapabilityToken {
     pub domain_scope: Option<DomainId>,
     pub domain_epoch: Option<RevocationEpoch>,
     pub key_protection: KeyProtection,
-    /// Root signature over the root fields above (issued by T1).
-    pub root_signature_hex: String,
+    /// Only the terminal MAC is transmitted, including on attenuated tokens.
+    pub attenuation_tag: [u8; 32],
     /// Attenuation chain: holders may append caveats, never remove them.
     pub caveats: Vec<Caveat>,
 }
@@ -90,11 +92,26 @@ struct RootTokenPreimage<'a> {
     key_protection: KeyProtection,
 }
 
+type CapabilityMac = Hmac<Sha256>;
+
+fn mac(key: &[u8; 32], message: &[u8]) -> CapabilityMac {
+    let mut mac = CapabilityMac::new_from_slice(key).expect("SHA-256 HMAC accepts 32-byte keys");
+    mac.update(message);
+    mac
+}
+
+fn caveat_mac(key: &[u8; 32], caveat: &Caveat) -> CapabilityMac {
+    // All variants contain only JSON-representable scalar types or sorted sets.
+    let bytes = serde_json::to_vec(caveat).expect("caveat serializes to JSON");
+    mac(key, &bytes)
+}
+
 impl CapabilityToken {
     /// Attenuate this token by appending a caveat (§8.3, INV-06).
     /// Attenuation can NEVER expand the permitted operation set or extend lifetime.
     pub fn attenuate(&self, caveat: Caveat) -> Self {
         let mut next = self.clone();
+        next.attenuation_tag = caveat_mac(&self.attenuation_tag, &caveat).finalize().into_bytes().into();
         next.caveats.push(caveat);
         next
     }
@@ -167,6 +184,7 @@ pub fn check_rule_of_two(
 /// T1 Policy Service: owns capability minting, verification, revocation epochs, and bundle signing (§7.2).
 pub struct PolicyService {
     signing_key: SigningKey,
+    capability_key: [u8; 32],
     key_protection: KeyProtection,
     policy_generation: ObjectGeneration,
     global_epoch: RevocationEpoch,
@@ -178,7 +196,10 @@ impl PolicyService {
     /// Create a new T1 Policy Service with a development software-held key (§7.2).
     pub fn new_software() -> Self {
         let signing_key = SigningKey::generate(&mut OsRng);
+        let mut capability_key = [0u8; 32];
+        OsRng.fill_bytes(&mut capability_key);
         Self {
+            capability_key,
             signing_key,
             key_protection: KeyProtection::Software,
             policy_generation: ObjectGeneration::INITIAL,
@@ -235,7 +256,7 @@ impl PolicyService {
         let bytes = serde_json::to_vec(&preimage).map_err(|e| {
             MyelinError::new(ErrorClass::PolicyCompilationFailed, e.to_string())
         })?;
-        let sig = self.signing_key.sign(&bytes);
+        let attenuation_tag = mac(&self.capability_key, &bytes).finalize().into_bytes().into();
 
         Ok(CapabilityToken {
             grant_id,
@@ -248,7 +269,7 @@ impl PolicyService {
             domain_scope,
             domain_epoch,
             key_protection: self.key_protection,
-            root_signature_hex: hex::encode(sig.to_bytes()),
+            attenuation_tag,
             caveats: Vec::new(),
         })
     }
@@ -290,7 +311,7 @@ impl PolicyService {
             ));
         }
 
-        // 2. Verify T1 root signature.
+        // 2. Recompute the first-party macaroon chain from the secret T1 root key.
         let preimage = RootTokenPreimage {
             grant_id: token.grant_id,
             principal_id: token.principal_id,
@@ -306,21 +327,16 @@ impl PolicyService {
         let bytes = serde_json::to_vec(&preimage).map_err(|e| {
             MyelinError::new(ErrorClass::PolicyCompilationFailed, e.to_string())
         })?;
-        let sig_bytes = hex::decode(&token.root_signature_hex).map_err(|_| {
-            MyelinError::new(ErrorClass::DelegationInvalid, "invalid token signature hex")
+        let mut verifier = mac(&self.capability_key, &bytes);
+        for caveat in &token.caveats {
+            verifier = caveat_mac(&verifier.finalize().into_bytes().into(), caveat);
+        }
+        verifier.verify_slice(&token.attenuation_tag).map_err(|_| {
+            MyelinError::new(ErrorClass::DelegationInvalid, "invalid capability authentication tag")
         })?;
-        let sig = Signature::from_slice(&sig_bytes).map_err(|_| {
-            MyelinError::new(ErrorClass::DelegationInvalid, "malformed token signature")
-        })?;
-        self.signing_key
-            .verifying_key()
-            .verify(&bytes, &sig)
-            .map_err(|_| {
-                MyelinError::new(
-                    ErrorClass::Unauthorized,
-                    "capability token signature verification failed",
-                )
-            })?;
+        if token.policy_generation != self.policy_generation {
+            return Err(MyelinError::new(ErrorClass::CapabilityRevoked, "obsolete policy generation"));
+        }
 
         // 3. Check explicit grant revocation and global/per-Domain epochs (INV-17).
         if self.revoked_grants.contains(&token.grant_id) {
