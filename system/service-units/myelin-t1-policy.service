@@ -1,0 +1,14 @@
+[Unit]
+Description=MyelinOS T1 Policy & Capability Signing Service
+Before=myelind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/myelin status --json
+User=myelin-t1
+Group=myelin-t1
+NoNewPrivileges=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

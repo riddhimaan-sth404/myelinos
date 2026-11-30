@@ -5,8 +5,8 @@ use std::path::Path;
 
 use myelin_audit::{AuditChain, AuditEventEnvelope, EventAuthority};
 use myelin_domain::DomainRecord;
-use myelin_types::{CommandId, DomainId, ErrorClass, MyelinError, MyelinResult};
-use rusqlite::{Connection, OptionalExtension, params};
+use myelin_types::{CommandId, DomainId, ErrorClass, ExecutionId, MyelinError, MyelinResult, PrincipalId};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 /// Persisted command execution state for idempotency and restart recovery (§8.4).
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 pub struct CommandRecord {
     pub command_id: CommandId,
     pub idempotency_key: String,
+    pub operation_digest: String,
     pub status: String,
     pub response_json: Option<String>,
 }
@@ -66,6 +67,17 @@ impl PlatformStore {
                 idempotency_key TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL,
                 response_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS scoped_commands (
+                command_id TEXT NOT NULL PRIMARY KEY,
+                principal_id TEXT NOT NULL,
+                execution_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                operation_digest TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('InProgress','Committed','Failed')),
+                response_json TEXT,
+                UNIQUE (principal_id, execution_id, idempotency_key)
             );
             ",
         )
@@ -193,61 +205,61 @@ impl PlatformStore {
         }
     }
 
-    /// Look up an idempotency key for retry deduplication (§8.4).
-    pub fn find_command_by_idempotency(
-        &self,
-        idempotency_key: &str,
+    /// Reserve the key before any effect. Another worker or retry observes the
+    /// receipt, including after a crash between dispatch and finalization.
+    pub fn reserve_command(
+        &mut self,
+        command_id: CommandId,
+        principal: PrincipalId,
+        execution: Option<ExecutionId>,
+        key: &str,
+        digest: &str,
     ) -> MyelinResult<Option<CommandRecord>> {
-        let row: Option<(String, String, String, Option<String>)> = self
-            .conn
-            .query_row(
-                "SELECT command_id, idempotency_key, status, response_json
-                 FROM commands WHERE idempotency_key = ?1",
-                params![idempotency_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
-
-        match row {
-            Some((cmd_str, key, status, response_json)) => {
-                let uuid_part = cmd_str.strip_prefix("cmd_").unwrap_or(&cmd_str);
-                let command_id = CommandId::parse(uuid_part).map_err(|e| {
-                    MyelinError::new(ErrorClass::InvalidInput, format!("bad command id: {e}"))
-                })?;
-                Ok(Some(CommandRecord {
-                    command_id,
-                    idempotency_key: key,
-                    status,
-                    response_json,
-                }))
-            }
-            None => Ok(None),
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_err)?;
+        // Old receipts lack the principal and payload needed for a safe replay.
+        let legacy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commands WHERE idempotency_key=?1 OR command_id=?2)",
+            params![key, command_id.to_string()], |r| r.get(0)
+        ).map_err(sqlite_err)?;
+        if legacy {
+            return Err(MyelinError::new(ErrorClass::RecoveryRequired, "legacy command needs reconciliation"));
         }
+        let existing = find_command(&tx, principal, execution, key)?;
+        if let Some(ref record) = existing {
+            if record.operation_digest != digest {
+                return Err(MyelinError::new(ErrorClass::ObjectConflict, "key already used for another operation"));
+            }
+        } else {
+            let inserted = tx.execute(
+                "INSERT INTO scoped_commands
+                 (command_id,principal_id,execution_id,idempotency_key,operation_digest,status)
+                 VALUES (?1,?2,?3,?4,?5,'InProgress') ON CONFLICT(command_id) DO NOTHING",
+                params![command_id.to_string(), principal.to_string(), execution.map(|e| e.to_string()).unwrap_or_default(), key, digest],
+            ).map_err(sqlite_err)?;
+            if inserted != 1 {
+                return Err(MyelinError::new(ErrorClass::ObjectConflict, "command ID already in use"));
+            }
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(existing)
     }
 
-    pub fn save_command_result(
-        &self,
-        command_id: CommandId,
-        idempotency_key: &str,
-        status: &str,
-        response_json: Option<&str>,
+    pub fn find_command_by_idempotency(
+        &self, principal: PrincipalId, execution: Option<ExecutionId>, key: &str,
+    ) -> MyelinResult<Option<CommandRecord>> {
+        find_command(&self.conn, principal, execution, key)
+    }
+
+    pub fn finish_command(
+        &self, command: CommandId, success: bool, result_json: &str,
     ) -> MyelinResult<()> {
-        self.conn
-            .execute(
-                "INSERT INTO commands (command_id, idempotency_key, status, response_json)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(idempotency_key) DO UPDATE SET
-                    status = excluded.status,
-                    response_json = excluded.response_json",
-                params![
-                    command_id.to_string(),
-                    idempotency_key,
-                    status,
-                    response_json
-                ],
-            )
-            .map_err(sqlite_err)?;
+        let count = self.conn.execute(
+            "UPDATE scoped_commands SET status=?1,response_json=?2 WHERE command_id=?3 AND status='InProgress'",
+            params![if success { "Committed" } else { "Failed" }, result_json, command.to_string()],
+        ).map_err(sqlite_err)?;
+        if count != 1 {
+            return Err(MyelinError::new(ErrorClass::RecoveryRequired, "missing pending command receipt"));
+        }
         Ok(())
     }
 
@@ -260,6 +272,23 @@ impl PlatformStore {
             .map_err(sqlite_err)?;
         Ok(count as usize)
     }
+}
+
+fn find_command(
+    conn: &Connection, principal: PrincipalId, execution: Option<ExecutionId>, key: &str,
+) -> MyelinResult<Option<CommandRecord>> {
+    let row: Option<(String, String, String, Option<String>)> = conn.query_row(
+        "SELECT command_id,operation_digest,status,response_json FROM scoped_commands
+         WHERE principal_id=?1 AND execution_id=?2 AND idempotency_key=?3",
+        params![principal.to_string(), execution.map(|e| e.to_string()).unwrap_or_default(), key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional().map_err(sqlite_err)?;
+    row.map(|(id, operation_digest, status, response_json)| {
+        let command_id = CommandId::parse(id.strip_prefix("cmd_").unwrap_or(&id)).map_err(|e| {
+            MyelinError::new(ErrorClass::InvalidInput, format!("bad command ID: {e}"))
+        })?;
+        Ok(CommandRecord { command_id, operation_digest, status, response_json, idempotency_key: key.into() })
+    }).transpose()
 }
 
 fn sqlite_err(e: rusqlite::Error) -> MyelinError {

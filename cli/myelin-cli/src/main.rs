@@ -24,6 +24,9 @@ enum Commands {
     Probe,
     /// Show platform API version and status
     Status,
+    /// Query the running diagnostic daemon over its local Unix socket.
+    #[cfg(target_os = "linux")]
+    DaemonStatus,
     /// Verify tamper-evident audit chain in a SQLite WAL store
     VerifyAudit {
         /// Path to the Myelin SQLite store
@@ -58,6 +61,31 @@ fn main() {
                     eprintln!("Probe error: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Commands::DaemonStatus => {
+            use std::io::Read;
+            use std::os::unix::net::UnixStream;
+            use std::time::Duration;
+            let result = (|| -> Result<myelin_api::DaemonStatus, Box<dyn std::error::Error>> {
+                let stream = UnixStream::connect(myelin_api::diagnostics_socket())?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut bytes = Vec::new();
+                stream.take(65537).read_to_end(&mut bytes)?;
+                if bytes.len() > 65536 {
+                    return Err("oversized diagnostics response".into());
+                }
+                let report: myelin_api::DaemonStatus = serde_json::from_slice(&bytes)?;
+                if !report.api_version.is_compatible_with(&ApiVersion::CURRENT) {
+                    return Err("unsupported diagnostics version".into());
+                }
+                Ok(report)
+            })();
+            match result {
+                Ok(report) if cli.json => println!("{}", serde_json::to_string_pretty(&report).unwrap()),
+                Ok(report) => println!("myelind {} ({}) authenticated uid {}", report.api_version, report.backend.backend_name, report.peer_uid),
+                Err(err) => { eprintln!("Daemon status unavailable: {err}"); std::process::exit(1); }
             }
         }
         Commands::Status => {

@@ -1,17 +1,20 @@
 [Unit]
-Description=MyelinOS T0 Orchestrator Daemon (myelind)
-After=network-online.target myelin-t1-policy.service
-Requires=myelin-t1-policy.service
+Description=MyelinOS local platform diagnostics
+After=local-fs.target
 
 [Service]
-Type=notify
+Type=exec
 ExecStart=/usr/bin/myelind
-User=myelin-t0
-Group=myelin-t0
+DynamicUser=yes
+RuntimeDirectory=myelin
+RuntimeDirectoryMode=0755
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target

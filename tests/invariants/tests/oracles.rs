@@ -586,3 +586,58 @@ fn taint_and_rule_of_two() {
     // With explicit human approval => ALLOWED.
     check_rule_of_two(true, TrustClass::External, true, true).unwrap();
 }
+
+#[test]
+fn caveat_chain_authenticates_the_complete_delegation() {
+    let policy = PolicyService::new_software();
+    let principal = make_user_principal(1000);
+    let auth = myelin_identity::AuthenticationContext::authenticate(&principal, live_peer(1000), None).unwrap();
+    let domain = DomainId::new();
+    let root = policy.mint_root_token(principal.id, BTreeSet::from([CapabilityOp::DomainInspect]), Duration::minutes(5), None).unwrap();
+    let child = root.attenuate(Caveat::ScopedDomain(domain)).attenuate(Caveat::AllowedOps(root.root_ops.clone()));
+    let verify = |token: &_| policy.authorize(&auth, token, CapabilityOp::DomainInspect, Some(domain), None, false);
+    verify(&child).unwrap();
+
+    let mut incomplete = child.clone();
+    incomplete.caveats.pop();
+    assert_eq!(verify(&incomplete).unwrap_err().class, ErrorClass::DelegationInvalid);
+    let mut reordered = child.clone();
+    reordered.caveats.reverse();
+    assert_eq!(verify(&reordered).unwrap_err().class, ErrorClass::DelegationInvalid);
+    let mut changed_root = child;
+    changed_root.root_expires_at += Duration::minutes(1);
+    assert_eq!(verify(&changed_root).unwrap_err().class, ErrorClass::DelegationInvalid);
+}
+
+#[test]
+fn retry_requires_current_authority_and_the_original_payload() {
+    let store = PlatformStore::open_in_memory().unwrap();
+    let mut daemon = MyelinDaemon::new(FakeDomainBackend::new_full_enforced(), store).unwrap();
+    let user = make_user_principal(1000);
+    let other = make_user_principal(1001);
+    daemon.register_principal(user.clone());
+    daemon.register_principal(other.clone());
+    let token = daemon.policy.mint_root_token(user.id, BTreeSet::from([CapabilityOp::DomainCreate]), Duration::minutes(5), None).unwrap();
+    let request = ApiRequest {
+        schema_version: ApiVersion::CURRENT, request_id: CommandId::new(), correlation_id: CorrelationId::new(),
+        idempotency_key: Some("test-retry".into()), peer: live_peer(1000), principal_id: user.id,
+        execution_id: None, token: Some(token.clone()), operation: PlatformOperation::CreateDomain { spec: standard_domain_spec(user.id) },
+        deadline: None, human_approved: false,
+    };
+    daemon.handle_request(request.clone()).unwrap();
+    let mut other_query = request.clone();
+    other_query.operation = PlatformOperation::QueryCommand { idempotency_key: "test-retry".into() };
+    other_query.idempotency_key = None;
+    other_query.principal_id = other.id;
+    other_query.peer = live_peer(1001);
+    other_query.token = None;
+    assert_eq!(daemon.handle_request(other_query).unwrap_err().class, ErrorClass::ObjectNotFound);
+    let mut conflict = request.clone();
+    if let PlatformOperation::CreateDomain { spec } = &mut conflict.operation {
+        spec.label = "different".into();
+    }
+    assert_eq!(daemon.handle_request(conflict).unwrap_err().class, ErrorClass::ObjectConflict);
+    daemon.policy.revoke_grant(token.grant_id);
+    assert_eq!(daemon.handle_request(request).unwrap_err().class, ErrorClass::CapabilityRevoked);
+    assert_eq!(daemon.domains.list().len(), 1);
+}

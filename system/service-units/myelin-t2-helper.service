@@ -1,0 +1,13 @@
+[Unit]
+Description=MyelinOS T2 Narrow Privileged Helper
+After=myelin-t1-policy.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/myelin-t2-helper
+User=root
+Group=root
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SETUID CAP_SETGID
+
+[Install]
+WantedBy=multi-user.target

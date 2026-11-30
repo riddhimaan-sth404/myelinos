@@ -18,3 +18,4 @@ myelin-audit.workspace = true
 myelin-store.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+myelin-api.workspace = true

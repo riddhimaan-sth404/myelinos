@@ -181,3 +181,17 @@ pub enum ApiResponse {
         status: String,
     },
 }
+
+/// Public diagnostics returned once per authenticated connection.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub api_version: ApiVersion,
+    pub peer_uid: u32,
+    pub backend: BackendCapabilities,
+}
+
+pub fn diagnostics_socket() -> std::path::PathBuf {
+    std::env::var_os("MYELIN_DIAGNOSTICS_SOCKET")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/run/myelin/status.sock".into())
+}
