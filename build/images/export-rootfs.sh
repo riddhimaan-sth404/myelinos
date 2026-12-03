@@ -11,7 +11,15 @@ chroot "$root" /bin/sh -ec '
     cd /
     sha256sum --quiet -c /usr/share/myelin/platform.sha256
 ' >&2
+kernel_excludes=()
+if [[ ${2:-} == --omit-kernel ]]; then
+    kernel_excludes=(
+        '--exclude=./boot/vmlinuz-*' '--exclude=./boot/config-*'
+        '--exclude=./boot/System.map-*' '--exclude=./usr/lib/modules' '--exclude=./lib/modules'
+    )
+fi
 exec tar -C "$root" --one-file-system --numeric-owner --xattrs --acls \
+    "${kernel_excludes[@]}" \
     --exclude=./sources --exclude=./jhalfs --exclude=./tools --exclude='./dev/*' \
     --exclude='./proc/*' --exclude='./sys/*' --exclude='./run/*' --exclude='./tmp/*' \
     --exclude='./var/tmp/*' --exclude=./etc/machine-id --exclude=./var/lib/dbus/machine-id \

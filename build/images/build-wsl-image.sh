@@ -9,7 +9,7 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 bash "$(dirname "$0")/export-rootfs.sh" "$root" |
     tar -C "$stage" --xattrs --acls --numeric-owner -xpf -
-chroot "$stage" /usr/bin/useradd --create-home --shell /bin/bash myelin
+chroot "$stage" /usr/sbin/useradd --create-home --shell /bin/bash myelin
 cat >"$stage/etc/wsl.conf" <<'WSL'
 [boot]
 systemd=true
@@ -27,6 +27,8 @@ appendWindowsPath=false
 WSL
 # Direct-kernel VM images have a disk label. WSL mounts its own root.
 : >"$stage/etc/fstab"
+# Generate an instance ID at boot without launching systemd's interactive setup.
+install -m 0444 /dev/null "$stage/etc/machine-id"
 tar -C "$stage" --xattrs --acls --numeric-owner -cf - . | gzip -1 >"$out/myelinos.tar.gz.partial"
 mv "$out/myelinos.tar.gz.partial" "$out/myelinos.tar.gz"
 (cd "$out" && sha256sum myelinos.tar.gz > SHA256SUMS)

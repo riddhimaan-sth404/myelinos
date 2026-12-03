@@ -34,7 +34,36 @@ wsl -d MyelinOS --cd / -- cat /etc/lfs-release
 wsl -d MyelinOS --cd / -- myelin daemon-status --json
 ~~~
 
-The VM boots the generated kernel. WSL supplies its own kernel and mounts the imported filesystem. The physical-disk installer is a planning prototype.
+The VM boots the generated kernel. WSL supplies its own kernel and mounts the imported filesystem.
+
+## Build the two-stage installer ISO
+
+The ISO targets x86-64 systems booted in UEFI mode with Secure Boot disabled. The first stage uses a text console, creates GPT and ext4 filesystems on a blank disk, and installs the LFS system and an EFI bootloader. It shows the disk and requires typing its full path as part of the confirmation. After restart, sign in to GNOME to open the second stage. The initial setup app saves a device nickname for that account.
+
+Build on a dedicated x86-64 Linux machine or VM. On Ubuntu or Debian, install the ISO tools `busybox-static`, `binutils`, `cpio`, `dosfstools`, `e2fsprogs`, `grub-common`, `grub-efi-amd64-bin`, `mtools`, `util-linux`, `xorriso`, and `zstd` alongside the LFS build prerequisites. The ISO copies only the installer tools and their libraries into RAM. It streams the compressed desktop filesystem from the boot medium.
+
+The source-build command requires a trusted BLFS desktop provisioner. The pipeline invokes it as root with the absolute path to the offline LFS root. It must install GNOME, a working display manager and session, GTK 4, and the Python `gi` bindings into that root. It must enable the display manager and release any temporary mounts before returning.
+
+The ISO builds the pinned Linux 7.3.7 kernel separately from the LFS book's kernel and userspace headers. The installer and installed system use the same kernel. The ISO profile builds storage, console, VirtualBox VMSVGA, virtio, and Myelin runtime support into the image. The build caches its output under `~/.cache/myelin-iso-kernel` and defaults to four compile jobs. Set `MYELIN_KERNEL_JOBS` on the Linux builder to change that.
+
+~~~bash
+# Linux
+python3 build/bootstrap/build-iso.py --root /mnt/myelin-lfs --output /var/tmp/myelin-iso \
+  --desktop-provisioner /absolute/path/to/provision-gnome.sh
+
+# macOS or any host using a dedicated Linux builder over SSH
+python3 build/bootstrap/build-iso.py --ssh builder --repo /home/builder/myelinos \
+  --root /mnt/myelin-lfs --output /var/tmp/myelin-iso \
+  --desktop-provisioner /absolute/path/to/provision-gnome.sh
+~~~
+
+~~~powershell
+# Windows
+python build/bootstrap/build-iso.py --wsl MyelinBuilder --root /mnt/myelin-lfs `
+  --output /var/tmp/myelin-iso --desktop-provisioner /absolute/path/to/provision-gnome.sh
+~~~
+
+Use `--package-only` in place of `--desktop-provisioner` to package a completed desktop-enabled root. Paths and output are on the Linux builder. The output contains `myelinos.iso` and `SHA256SUMS`. To try the installation, attach the ISO and an empty virtual disk to a UEFI VM.
 
 ## Platform checks
 

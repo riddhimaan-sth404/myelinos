@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Set up MyelinOS
+Exec=/usr/bin/python3 /usr/libexec/myelin-setup.py
+OnlyShowIn=GNOME;
+Terminal=false
