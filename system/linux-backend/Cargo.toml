@@ -10,3 +10,4 @@ myelin-types.workspace = true
 myelin-backend.workspace = true
 myelin-resource.workspace = true
 chrono.workspace = true
+libc.workspace = true

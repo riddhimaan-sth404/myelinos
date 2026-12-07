@@ -76,6 +76,10 @@ define_typed_id!(
     WorkspaceId, "wks"
 );
 define_typed_id!(
+    /// Stable identity of a project coordination record (§5.6).
+    ProjectId, "prj"
+);
+define_typed_id!(
     /// Unique durable event record identifier (§15.2).
     EventId, "evt"
 );

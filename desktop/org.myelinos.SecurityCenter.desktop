@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MyelinOS Security Center
+Comment=Monitor dynamic security domains, isolation controls, and system snapshots
+Exec=/usr/bin/myelin-security-center
+Icon=security-high
+Terminal=false
+Categories=System;Security;Settings;
+StartupNotify=true

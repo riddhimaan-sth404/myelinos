@@ -52,3 +52,26 @@ pub fn promote_candidate(
     evaluate_promotion_gate(deterministic_checks_passed, llm_judge_approved)?;
     Ok(candidate.clone())
 }
+
+/// Generate mutated candidate genomes from a base Architecture (§17.12, §25, §51).
+pub fn mutate_candidates(
+    base: &Architecture,
+    models: &[&str],
+    planners: &[PlannerStrategy],
+    memories: &[MemoryStrategy],
+) -> Vec<Architecture> {
+    let mut out = Vec::new();
+    for &m in models {
+        for &p in planners {
+            for &mem in memories {
+                let g = Genome {
+                    model_name: m.to_string(),
+                    planner: p,
+                    memory: mem,
+                };
+                out.push(g.apply_to_candidate(base));
+            }
+        }
+    }
+    out
+}

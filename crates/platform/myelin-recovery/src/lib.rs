@@ -2,14 +2,15 @@
 //! and advisory persistence classification (§5.10, §14.4–§14.7, INV-16, INV-17).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
-use myelin_workspace::Workspace;
 use myelin_types::{
     DomainId, ErrorClass, ExecutionId, ExternalEffectClass, MyelinError, MyelinResult,
     ObjectGeneration, PrincipalId, RevocationEpoch, SnapshotId, WorkspaceId,
 };
+use myelin_workspace::{MergePolicy, Workspace};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -87,11 +88,31 @@ impl PersistenceClassifier {
 #[derive(Default)]
 pub struct RecoveryManager {
     snapshots: HashMap<SnapshotId, Snapshot>,
+    database: Option<Connection>,
 }
 
 impl RecoveryManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Open the durable snapshot index in a service-owned state directory.
+    pub fn open(path: impl AsRef<Path>) -> MyelinResult<Self> {
+        let database = Connection::open(path).map_err(snapshot_storage_error)?;
+        database
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             CREATE TABLE IF NOT EXISTS workspace_snapshots (
+                 snapshot_id TEXT PRIMARY KEY,
+                 record_json TEXT NOT NULL
+             );",
+            )
+            .map_err(snapshot_storage_error)?;
+        Ok(Self {
+            snapshots: HashMap::new(),
+            database: Some(database),
+        })
     }
 
     /// Capture a snapshot of specific workspace-relative paths.
@@ -106,6 +127,21 @@ impl RecoveryManager {
         paths: &[&str],
         external_effects: Vec<ExternalEffectRecord>,
     ) -> MyelinResult<Snapshot> {
+        if !workspace.can_read(caller) {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                "caller lacks workspace read access",
+            ));
+        }
+        if workspace
+            .domain_id
+            .is_some_and(|current| current != domain_id)
+        {
+            return Err(MyelinError::new(
+                ErrorClass::RestoreConflict,
+                "workspace belongs to another Domain",
+            ));
+        }
         let mut captured_files = BTreeMap::new();
         for &rel in paths {
             let bytes = workspace.read_file(caller, rel)?;
@@ -123,7 +159,17 @@ impl RecoveryManager {
             external_effects,
             created_at: Utc::now(),
         };
-        self.snapshots.insert(snap.id, snap.clone());
+        if let Some(database) = &self.database {
+            let json = serde_json::to_string(&snap).map_err(snapshot_storage_error)?;
+            database
+                .execute(
+                    "INSERT INTO workspace_snapshots VALUES (?1, ?2)",
+                    params![snap.id.to_string(), json],
+                )
+                .map_err(snapshot_storage_error)?;
+        } else {
+            self.snapshots.insert(snap.id, snap.clone());
+        }
         Ok(snap)
     }
 
@@ -139,17 +185,28 @@ impl RecoveryManager {
         selected_paths: &[&str],
         current_revocation_epoch: RevocationEpoch,
     ) -> MyelinResult<RestoreOutcome> {
-        let snap = self.snapshots.get(&snapshot_id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "snapshot not found")
-        })?;
-        if snap.workspace_id != workspace.id {
+        if !workspace.can_write(caller) {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                "caller lacks workspace write access",
+            ));
+        }
+        let snap = self
+            .load_snapshot(snapshot_id)?
+            .ok_or_else(|| MyelinError::new(ErrorClass::ObjectNotFound, "snapshot not found"))?;
+        if snap.workspace_id != workspace.id
+            || workspace
+                .domain_id
+                .is_some_and(|current| current != snap.domain_id)
+        {
             return Err(MyelinError::new(
                 ErrorClass::RestoreConflict,
                 "snapshot belongs to a different workspace",
             ));
         }
 
-        let mut restored_paths = Vec::new();
+        // Validate the entire selection before making the first change.
+        let mut selected = Vec::new();
         for &rel in selected_paths {
             let bytes = snap.captured_files.get(rel).ok_or_else(|| {
                 MyelinError::new(
@@ -157,16 +214,24 @@ impl RecoveryManager {
                     format!("path {rel} not present in snapshot"),
                 )
             })?;
-            let target = workspace.resolve_safe_path(rel)?;
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    MyelinError::new(ErrorClass::BackendUnavailable, e.to_string())
-                })?;
+            workspace.resolve_safe_path(rel)?;
+            selected.push((rel, bytes));
+        }
+        let mut restored_paths = Vec::new();
+        for (rel, bytes) in selected {
+            if let Err(err) =
+                workspace.write_file(caller, execution_id, rel, bytes, MergePolicy::AutoScratch)
+            {
+                if restored_paths.is_empty() {
+                    return Err(err);
+                }
+                return Err(MyelinError::new(
+                    ErrorClass::OperationPartiallyCompleted,
+                    format!(
+                        "restore applied {restored_paths:?} before writing {rel} failed: {err}"
+                    ),
+                ));
             }
-            let _ = (caller, execution_id);
-            fs::write(&target, bytes).map_err(|e| {
-                MyelinError::new(ErrorClass::BackendUnavailable, e.to_string())
-            })?;
             restored_paths.push(rel.to_string());
         }
 
@@ -192,4 +257,36 @@ impl RecoveryManager {
             grants_reissued: false, // INV-17: restore never resurrects old grants
         })
     }
+
+    fn load_snapshot(&self, id: SnapshotId) -> MyelinResult<Option<Snapshot>> {
+        let Some(database) = &self.database else {
+            return Ok(self.snapshots.get(&id).cloned());
+        };
+        let raw: Option<String> = database
+            .query_row(
+                "SELECT record_json FROM workspace_snapshots WHERE snapshot_id = ?1",
+                params![id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(snapshot_storage_error)?;
+        raw.map(|raw| {
+            let snapshot: Snapshot = serde_json::from_str(&raw).map_err(snapshot_storage_error)?;
+            if snapshot.id != id {
+                return Err(MyelinError::new(
+                    ErrorClass::ArtifactIntegrityFailed,
+                    "snapshot ID mismatch",
+                ));
+            }
+            Ok(snapshot)
+        })
+        .transpose()
+    }
+}
+
+fn snapshot_storage_error(error: impl std::fmt::Display) -> MyelinError {
+    MyelinError::new(
+        ErrorClass::BackendUnavailable,
+        format!("snapshot store: {error}"),
+    )
 }

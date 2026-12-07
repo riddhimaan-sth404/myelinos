@@ -12,8 +12,12 @@ path = "src/main.rs"
 [dependencies]
 myelin-types.workspace = true
 myelin-backend.workspace = true
+myelin-domain.workspace = true
 myelin-linux-backend.workspace = true
+myelin-resource.workspace = true
 myelin-policy.workspace = true
+myelin-package.workspace = true
+myelin-pkgmgr.workspace = true
 myelin-audit.workspace = true
 myelin-store.workspace = true
 clap.workspace = true

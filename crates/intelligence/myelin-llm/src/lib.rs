@@ -105,4 +105,103 @@ impl ModelRouter {
     pub fn total_tokens_used(&self) -> u64 {
         self.total_tokens_used
     }
+
+    /// Route with retries and fallback across ordered providers (§18.2, §22).
+    pub fn route_with_fallback(
+        &mut self,
+        providers: &[&dyn ModelProvider],
+        req: &ModelRequest,
+        retries_per_provider: usize,
+    ) -> MyelinResult<ModelResponse> {
+        let mut last_err = MyelinError::new(ErrorClass::ResourceUnavailable, "no model providers configured");
+        for provider in providers {
+            for _ in 0..=retries_per_provider {
+                match self.route(*provider, req) {
+                    Ok(resp) => return Ok(resp),
+                    Err(e) => last_err = e,
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
+/// Real HTTP OpenAI-compatible provider (e.g. local Ollama / vLLM / API endpoint) (§18.2, §49).
+pub struct HttpOpenAiProvider {
+    pub name: String,
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub timeout_secs: u64,
+}
+
+impl HttpOpenAiProvider {
+    pub fn new(
+        name: impl Into<String>,
+        endpoint: impl Into<String>,
+        model: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            endpoint: endpoint.into(),
+            model: model.into(),
+            api_key,
+            timeout_secs: 30,
+        }
+    }
+}
+
+impl ModelProvider for HttpOpenAiProvider {
+    fn provider_name(&self) -> &str {
+        &self.name
+    }
+
+    fn infer(&self, req: &ModelRequest) -> MyelinResult<ModelResponse> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "max_tokens": req.max_tokens,
+            "messages": [{"role": "user", "content": req.prompt}],
+        });
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args([
+            "-fsS",
+            "--max-time",
+            &self.timeout_secs.to_string(),
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+            &body.to_string(),
+        ]);
+        if let Some(ref key) = self.api_key {
+            cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+        }
+        cmd.arg(&self.endpoint);
+        let out = cmd.output().map_err(|e| {
+            MyelinError::new(ErrorClass::ResourceUnavailable, format!("curl llm invoke: {e}"))
+        })?;
+        if !out.status.success() {
+            return Err(MyelinError::new(
+                ErrorClass::ResourceUnavailable,
+                format!("HTTP model provider error: {}", String::from_utf8_lossy(&out.stderr).trim()),
+            ));
+        }
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+            MyelinError::new(ErrorClass::InvalidInput, format!("invalid model JSON: {e}"))
+        })?;
+        let content = json["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let in_tok = json["usage"]["prompt_tokens"].as_u64().unwrap_or((req.prompt.len() / 4) as u64) as u32;
+        let out_tok = json["usage"]["completion_tokens"].as_u64().unwrap_or((content.len() / 4) as u64) as u32;
+        Ok(ModelResponse {
+            provider: self.name.clone(),
+            model: self.model.clone(),
+            content,
+            output_trust: req.input_trust.combine(TrustClass::Model),
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+        })
+    }
 }

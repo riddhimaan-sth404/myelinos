@@ -9,6 +9,7 @@ rust-version.workspace = true
 myelin-types.workspace = true
 myelin-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true

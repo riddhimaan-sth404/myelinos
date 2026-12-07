@@ -51,7 +51,13 @@ printf 'Type INSTALL %s to partition the blank target: ' "$disk"
 read -r confirmation
 [ "$confirmation" = "INSTALL $disk" ] || exit 0
 printf 'Checking the installation payload...\n'
-(cd "$media" && sha256sum -c /payload.sha256)
+# The large filesystem archive is verified while it is extracted below, so
+# the payload is read from the medium once instead of twice. Small files are
+# checked up front, before anything touches the target disk.
+payload_hash=$(awk '$2 == "myelinos.tar.zst" {print $1}' /payload.sha256)
+[ -n "$payload_hash" ] || fail "The installation payload manifest is incomplete."
+grep -v ' myelinos.tar.zst$' /payload.sha256 >/run/payload-small.sha256
+(cd "$media" && sha256sum -c /run/payload-small.sha256)
 check_disk
 required_bytes=$(cat "$media/setup/minimum-disk-bytes")
 [ "$(/sbin/blockdev --getsize64 "$disk")" -ge "$required_bytes" ] ||
@@ -76,16 +82,30 @@ find_partition() {
 esp=$(find_partition 1)
 system=$(find_partition 2)
 /sbin/mkfs.fat -F 32 "$esp"
-/sbin/mke2fs -q -t ext4 "$system"
-mount -t ext4 "$system" "$target"
+/sbin/mke2fs -q -t ext4 -E lazy_itable_init=1,lazy_journal_init=1 "$system"
+# The target is a fresh filesystem: relaxed journaling and larger read-ahead
+# only affect installation speed. The final mount options come from fstab.
+/sbin/blockdev --setra 4096 "$MYELIN_MEDIA_DEVICE" 2>/dev/null || :
+/sbin/blockdev --setra 4096 "$system" 2>/dev/null || :
+mount -t ext4 -o noatime,nobarrier,commit=600,data=writeback "$system" "$target"
 
 printf 'Installing the LFS filesystem...\n'
-# File-backed decompression lets tar detect decompressor errors through --zstd.
-/sbin/tar --zstd --numeric-owner --xattrs --xattrs-include='*' --acls -xpf "$media/myelinos.tar.zst" -C "$target"
+# File-backed decompression lets tar detect decompressor errors through
+# --zstd. The archive checksum runs in parallel with extraction and is
+# compared before the system is made bootable.
+(sha256sum "$media/myelinos.tar.zst" >/run/payload.actual) &
+verify_pid=$!
+extract_start=$(date +%s)
+extract_rc=0
+/sbin/tar --zstd --numeric-owner --xattrs --xattrs-include='*' --acls -xpf "$media/myelinos.tar.zst" -C "$target" || extract_rc=$?
+wait "$verify_pid" || :
+extract_seconds=$(($(date +%s) - extract_start))
+[ "$extract_rc" -eq 0 ] || fail "Extracting the filesystem failed."
+[ "$(awk '{print $1}' /run/payload.actual)" = "$payload_hash" ] ||
+    fail "The installation payload is corrupt. Reinstall from the medium."
+printf 'Filesystem installed in %ss.\n' "$extract_seconds"
 mkdir -p "$target/boot/efi" "$target/dev" "$target/proc"
-mkdir -p "$target/usr/libexec" "$target/etc/xdg/autostart" "$target/etc/systemd/system"
-cp "$media/setup/myelin-setup.py" "$target/usr/libexec/"
-cp "$media/setup/org.myelinos.Setup.desktop" "$target/etc/xdg/autostart/"
+mkdir -p "$target/etc/systemd/system"
 ln -sfn /usr/lib/systemd/system/graphical.target "$target/etc/systemd/system/default.target"
 mount -t vfat "$esp" "$target/boot/efi"
 mount -t devtmpfs devtmpfs "$target/dev"

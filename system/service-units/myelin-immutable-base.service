@@ -1,0 +1,16 @@
+[Unit]
+Description=MyelinOS Immutable Base System Guard
+DefaultDependencies=no
+After=local-fs.target
+Before=myelind.service multi-user.target
+ConditionPathExists=/usr/share/myelin/platform.sha256
+ConditionPathExists=!/var/lib/myelin/store/profiles/desktop/overlay/usr
+ConditionVirtualization=!wsl
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -ec 'mkdir -p /var/lib/myelin/store/blobs /var/lib/myelin/store/packages /var/lib/myelin/store/profiles /var/lib/myelin/store/generations; mount --bind /usr /usr && mount -o remount,bind,ro /usr'
+
+[Install]
+WantedBy=multi-user.target

@@ -456,3 +456,94 @@ impl PolicyService {
         })
     }
 }
+
+/// Scoped secret record managed by the mediated Secret Service (§6, §7.1, §10.2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretRecord {
+    pub secret_id: String,
+    pub allowed_purposes: Vec<String>,
+    pub allowed_destinations: Vec<String>,
+    pub provider_disclosure_allowed: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    value: String,
+}
+
+/// Mediated Secret Service (§6, §7.1, §10.2, INV-04): never exposes raw secrets
+/// without a valid `CapabilityOp::SecretUse` authorization, matching purpose,
+/// destination allow-list, and non-expired lease.
+#[derive(Debug, Default)]
+pub struct SecretBroker {
+    secrets: HashMap<String, SecretRecord>,
+}
+
+impl SecretBroker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn store_secret(
+        &mut self,
+        secret_id: impl Into<String>,
+        value: impl Into<String>,
+        allowed_purposes: Vec<String>,
+        allowed_destinations: Vec<String>,
+        provider_disclosure_allowed: bool,
+        expires_at: Option<DateTime<Utc>>,
+    ) {
+        let id = secret_id.into();
+        self.secrets.insert(
+            id.clone(),
+            SecretRecord {
+                secret_id: id,
+                allowed_purposes,
+                allowed_destinations,
+                provider_disclosure_allowed,
+                expires_at,
+                value: value.into(),
+            },
+        );
+    }
+
+    pub fn release_secret(
+        &self,
+        policy: &PolicyService,
+        auth: &AuthenticationContext,
+        token: &CapabilityToken,
+        secret_id: &str,
+        purpose: &str,
+        destination: &str,
+        is_external_provider: bool,
+    ) -> MyelinResult<&str> {
+        policy.authorize(auth, token, CapabilityOp::SecretUse, token.domain_scope, None, false)?;
+        let rec = self.secrets.get(secret_id).ok_or_else(|| {
+            MyelinError::new(ErrorClass::ObjectNotFound, format!("secret {secret_id} not found"))
+        })?;
+        if let Some(exp) = rec.expires_at
+            && Utc::now() > exp
+        {
+            return Err(MyelinError::new(
+                ErrorClass::CapabilityExpired,
+                format!("secret {secret_id} expired"),
+            ));
+        }
+        if !rec.allowed_purposes.iter().any(|p| p == purpose) {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                format!("secret {secret_id} denied for purpose {purpose}"),
+            ));
+        }
+        if !rec.allowed_destinations.iter().any(|d| d.eq_ignore_ascii_case(destination)) {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                format!("secret {secret_id} denied for destination {destination}"),
+            ));
+        }
+        if is_external_provider && !rec.provider_disclosure_allowed {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                format!("secret {secret_id} cannot be disclosed to external providers"),
+            ));
+        }
+        Ok(&rec.value)
+    }
+}

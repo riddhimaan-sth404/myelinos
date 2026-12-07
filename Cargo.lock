@@ -651,6 +651,7 @@ dependencies = [
  "myelin-core",
  "myelin-types",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -694,8 +695,12 @@ dependencies = [
  "myelin-api",
  "myelin-audit",
  "myelin-backend",
+ "myelin-domain",
  "myelin-linux-backend",
+ "myelin-package",
+ "myelin-pkgmgr",
  "myelin-policy",
+ "myelin-resource",
  "myelin-store",
  "myelin-types",
  "serde_json",
@@ -819,6 +824,7 @@ dependencies = [
  "myelin-core",
  "myelin-types",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -911,6 +917,7 @@ name = "myelin-linux-backend"
 version = "0.1.0-alpha.0"
 dependencies = [
  "chrono",
+ "libc",
  "myelin-backend",
  "myelin-resource",
  "myelin-types",
@@ -923,6 +930,7 @@ dependencies = [
  "chrono",
  "myelin-types",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -932,6 +940,7 @@ dependencies = [
  "chrono",
  "myelin-types",
  "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -955,6 +964,26 @@ dependencies = [
  "myelin-core",
  "myelin-types",
  "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "myelin-pkgmgr"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "libc",
+ "myelin-artifact",
+ "myelin-core",
+ "myelin-generation",
+ "myelin-package",
+ "myelin-store",
+ "myelin-types",
+ "serde",
+ "serde_json",
+ "sha2",
  "uuid",
 ]
 
@@ -986,6 +1015,7 @@ dependencies = [
  "myelin-policy",
  "myelin-types",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -996,7 +1026,9 @@ dependencies = [
  "myelin-core",
  "myelin-types",
  "myelin-workspace",
+ "rusqlite",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1004,9 +1036,12 @@ name = "myelin-release"
 version = "0.1.0-alpha.0"
 dependencies = [
  "chrono",
+ "ed25519-dalek",
+ "hex",
  "myelin-core",
  "myelin-types",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1088,6 +1123,7 @@ dependencies = [
  "chrono",
  "myelin-types",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1133,6 +1169,7 @@ name = "myelin-workspace"
 version = "0.1.0-alpha.0"
 dependencies = [
  "chrono",
+ "libc",
  "myelin-core",
  "myelin-types",
  "serde",

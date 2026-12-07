@@ -203,18 +203,21 @@ fn phase5_generations_transactions_and_recovery() {
     let dir = std::env::temp_dir().join(format!("myelin_rec_{}", ExecutionId::new()));
     let owner = PrincipalId::new();
     let exec_id = ExecutionId::new();
-    let wks = Workspace::new(owner, &dir, 4096).unwrap();
+    let mut wks = Workspace::new(owner, dir.join("workspace"), 4096).unwrap();
+    let reader = PrincipalId::new();
+    wks.shared_readers.insert(reader);
 
     wks.write_file(owner, exec_id, "important.txt", b"v1", MergePolicy::AutoScratch)
         .unwrap();
     wks.write_file(owner, exec_id, "user_newer.txt", b"keep-me", MergePolicy::AutoScratch)
         .unwrap();
 
-    let mut rec = RecoveryManager::new();
+    let db = dir.join("snapshots.db");
+    let mut rec = RecoveryManager::open(&db).unwrap();
     let snap = rec
         .capture_snapshot(
             &wks,
-            owner,
+            reader,
             DomainId::new(),
             ObjectGeneration::INITIAL,
             SnapshotConsistency::Quiesced,
@@ -226,10 +229,22 @@ fn phase5_generations_transactions_and_recovery() {
             }],
         )
         .unwrap();
+    drop(rec);
+    let rec = RecoveryManager::open(&db).unwrap();
 
     // Corrupt important.txt, then selectively restore only important.txt
     wks.write_file(owner, exec_id, "important.txt", b"corrupted", MergePolicy::AutoScratch)
         .unwrap();
+    let denied = rec.selective_restore(
+        snap.id, &wks, reader, exec_id, &["important.txt"], RevocationEpoch::INITIAL.next(),
+    ).unwrap_err();
+    assert_eq!(denied.class, ErrorClass::Unauthorized);
+    assert_eq!(wks.read_file(owner, "important.txt").unwrap(), b"corrupted");
+    let missing = rec.selective_restore(
+        snap.id, &wks, owner, exec_id, &["important.txt", "missing.txt"], RevocationEpoch::INITIAL.next(),
+    ).unwrap_err();
+    assert_eq!(missing.class, ErrorClass::ObjectNotFound);
+    assert_eq!(wks.read_file(owner, "important.txt").unwrap(), b"corrupted");
 
     let outcome = rec
         .selective_restore(
@@ -246,6 +261,27 @@ fn phase5_generations_transactions_and_recovery() {
     assert_eq!(wks.read_file(owner, "user_newer.txt").unwrap(), b"keep-me");
     assert!(!outcome.grants_reissued);
     assert_eq!(outcome.irreversible_external_effects.len(), 1);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = dir.join("outside");
+        std::fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, wks.root_path.join("outside-link")).unwrap();
+        std::fs::hard_link(&outside, wks.root_path.join("outside-hard-link")).unwrap();
+        for link in ["outside-link", "outside-hard-link"] {
+            assert_eq!(wks.read_file(owner, link).unwrap_err().class, ErrorClass::Unauthorized);
+            assert_eq!(
+                wks.write_file(owner, exec_id, link, b"replace", MergePolicy::AutoScratch)
+                    .unwrap_err().class,
+                ErrorClass::Unauthorized,
+            );
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        wks.write_file(owner, exec_id, "nested/path/file", b"value", MergePolicy::AutoScratch)
+            .unwrap();
+        assert_eq!(wks.read_file(owner, "nested/path/file").unwrap(), b"value");
+    }
 
     // 4. Advisory persistence classifier degrades to FrequentSnapshot on drift (§14.7)
     let drifted = PersistenceClassifier {

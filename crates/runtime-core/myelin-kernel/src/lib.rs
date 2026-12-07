@@ -181,6 +181,80 @@ impl AgentInstance {
         }
         Ok(())
     }
+
+    /// Add a goal and top-level task to the instance.
+    pub fn enqueue_goal(&mut self, description: impl Into<String>) -> Uuid {
+        let gid = Uuid::now_v7();
+        self.goals.push(Goal {
+            id: gid,
+            description: description.into(),
+            completed: false,
+        });
+        gid
+    }
+
+    pub fn enqueue_task(&mut self, goal_id: Uuid, title: impl Into<String>) -> Uuid {
+        let tid = Uuid::now_v7();
+        self.tasks.push(Task {
+            id: tid,
+            goal_id,
+            title: title.into(),
+            status: TaskStatus::Pending,
+        });
+        tid
+    }
+
+    /// Execute one scheduler turn over pending tasks (§17.2, §18.1, §48).
+    pub fn run_turn<F>(&mut self, mut executor: F) -> MyelinResult<Option<RuntimeCheckpoint>>
+    where
+        F: FnMut(&Task) -> MyelinResult<()>,
+    {
+        if self.status == AgentStatus::Created {
+            self.transition(AgentStatus::Ready)?;
+        }
+        if self.status == AgentStatus::Ready {
+            self.transition(AgentStatus::Running)?;
+        }
+        if self.status != AgentStatus::Running {
+            return Err(MyelinError::new(
+                ErrorClass::InvalidTransition,
+                format!("cannot run turn in state {:?}", self.status),
+            ));
+        }
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.status == TaskStatus::Pending) {
+            task.status = TaskStatus::InProgress;
+            match executor(task) {
+                Ok(()) => {
+                    task.status = TaskStatus::Completed;
+                }
+                Err(err) => {
+                    task.status = TaskStatus::Failed;
+                    self.transition(AgentStatus::Terminated)?;
+                    return Err(err);
+                }
+            }
+        }
+        if !self.tasks.is_empty() && self.tasks.iter().all(|t| t.status == TaskStatus::Completed) {
+            for g in &mut self.goals {
+                g.completed = true;
+            }
+            self.transition(AgentStatus::Terminated)?;
+        }
+        Ok(Some(self.checkpoint()))
+    }
+
+    /// Cancel all pending/in-progress tasks and transition to Terminated.
+    pub fn cancel(&mut self) -> MyelinResult<()> {
+        for task in &mut self.tasks {
+            if matches!(task.status, TaskStatus::Pending | TaskStatus::InProgress | TaskStatus::Blocked) {
+                task.status = TaskStatus::Cancelled;
+            }
+        }
+        if self.status == AgentStatus::Created {
+            self.transition(AgentStatus::Ready)?;
+        }
+        self.transition(AgentStatus::Terminated)
+    }
 }
 
 pub type KernelCorrelation = CorrelationId;

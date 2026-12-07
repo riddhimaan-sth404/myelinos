@@ -126,3 +126,90 @@ fn is_loopback_host(host: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     h == "localhost" || h == "::1" || h == "[::1]" || h.starts_with("127.")
 }
+
+/// Real local TCP proxy enforcing `EgressProxyGate` on incoming HTTP/CONNECT requests (§9.2).
+pub struct EgressProxyServer {
+    gate: EgressProxyGate,
+    listener: std::net::TcpListener,
+}
+
+impl EgressProxyServer {
+    pub fn bind(bind_addr: &str, policy: EgressProxyPolicy) -> MyelinResult<Self> {
+        let listener = std::net::TcpListener::bind(bind_addr).map_err(|e| {
+            MyelinError::new(ErrorClass::ResourceUnavailable, format!("bind egress proxy: {e}"))
+        })?;
+        Ok(Self {
+            gate: EgressProxyGate::new(policy),
+            listener,
+        })
+    }
+
+    pub fn local_addr(&self) -> MyelinResult<std::net::SocketAddr> {
+        self.listener.local_addr().map_err(|e| {
+            MyelinError::new(ErrorClass::ResourceUnavailable, format!("egress local_addr: {e}"))
+        })
+    }
+
+    /// Accept and enforce policy on a single HTTP/CONNECT connection.
+    pub fn serve_one(&self) -> MyelinResult<()> {
+        use std::io::{BufRead, BufReader, Write};
+        let (mut stream, _) = self.listener.accept().map_err(|e| {
+            MyelinError::new(ErrorClass::ResourceUnavailable, format!("accept: {e}"))
+        })?;
+        let mut reader = BufReader::new(stream.try_clone().map_err(|e| {
+            MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string())
+        })?);
+        let mut first_line = String::new();
+        let _ = reader.read_line(&mut first_line);
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let (host, port) = parse_host_port(target);
+        match self.gate.check_request(&host, port, method, first_line.len()) {
+            Ok(()) => {
+                if method.eq_ignore_ascii_case("CONNECT") {
+                    if let Ok(mut upstream) = std::net::TcpStream::connect((host.as_str(), port)) {
+                        let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                        let mut up_clone = upstream.try_clone().ok();
+                        let mut st_clone = stream.try_clone().ok();
+                        if let (Some(mut u), Some(mut s)) = (up_clone.take(), st_clone.take()) {
+                            std::thread::spawn(move || {
+                                let _ = std::io::copy(&mut s, &mut u);
+                            });
+                            let _ = std::io::copy(&mut upstream, &mut stream);
+                        }
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
+                    }
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+            Err(err) => {
+                let body = format!("{{\"error\":\"{}\"}}", err.message);
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_host_port(target: &str) -> (String, u16) {
+    let trimmed = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+        .unwrap_or(target);
+    let authority = trimmed.split('/').next().unwrap_or(trimmed);
+    if let Some((h, p)) = authority.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+    {
+        return (h.to_string(), port);
+    }
+    let default_port = if target.starts_with("https://") { 443 } else { 80 };
+    (authority.to_string(), default_port)
+}

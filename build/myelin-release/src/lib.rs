@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use myelin_core::ContentDigest;
 use myelin_types::{ErrorClass, GenerationId, MyelinError, MyelinResult};
 use serde::{Deserialize, Serialize};
@@ -51,22 +52,12 @@ pub struct TufTimestamp {
 }
 
 /// TUF verification state tracking monotonic versions to block rollback & freeze attacks (§40, Appendix D).
+#[derive(Default)]
 pub struct TufClientState {
     pub last_root_version: u64,
     pub last_targets_version: u64,
     pub last_snapshot_version: u64,
     pub last_timestamp_version: u64,
-}
-
-impl Default for TufClientState {
-    fn default() -> Self {
-        Self {
-            last_root_version: 0,
-            last_targets_version: 0,
-            last_snapshot_version: 0,
-            last_timestamp_version: 0,
-        }
-    }
 }
 
 impl TufClientState {
@@ -124,6 +115,37 @@ impl TufClientState {
         self.last_targets_version = targets.version;
         Ok(())
     }
+
+    /// Cryptographically verify Ed25519 threshold signatures over canonical TUF metadata (§40).
+    pub fn verify_signed_metadata(
+        &mut self,
+        root: &TufRoot,
+        timestamp: &TufTimestamp,
+        snapshot: &TufSnapshot,
+        targets: &TufTargets,
+        verifying_keys: &[VerifyingKey],
+        signatures_hex: &[String],
+        now: DateTime<Utc>,
+    ) -> MyelinResult<()> {
+        let payload = serde_json::to_vec(&(root, timestamp, snapshot, targets))
+            .map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        let mut valid_sigs = 0usize;
+        for (key, sig_hex) in verifying_keys.iter().zip(signatures_hex.iter()) {
+            if let Ok(raw) = hex::decode(sig_hex.trim())
+                && let Ok(sig) = Signature::from_slice(&raw)
+                && key.verify(&payload, &sig).is_ok()
+            {
+                valid_sigs += 1;
+            }
+        }
+        if valid_sigs < root.threshold {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                format!("TUF Ed25519 threshold not met: {valid_sigs}/{}", root.threshold),
+            ));
+        }
+        self.verify_update(root, timestamp, snapshot, targets, now)
+    }
 }
 
 /// First-boot platform integrity report (§36.5).
@@ -144,6 +166,29 @@ impl BootIntegrityReport {
             disk_encrypted_luks: luks,
             degraded_integrity_mode: degraded,
         }
+    }
+
+    /// Probe live Linux sysfs/dev nodes for Secure Boot, TPM 2.0, and LUKS/dm-crypt (§36.5).
+    pub fn probe_host() -> Self {
+        let secure_boot = std::fs::read_dir("/sys/firmware/efi/efivars")
+            .ok()
+            .and_then(|entries| {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with("SecureBoot-")
+                        && let Ok(bytes) = std::fs::read(entry.path())
+                    {
+                        return Some(bytes.last().copied() == Some(1));
+                    }
+                }
+                None
+            })
+            .unwrap_or(false);
+        let tpm = std::path::Path::new("/dev/tpmrm0").exists()
+            || std::path::Path::new("/dev/tpm0").exists();
+        let luks = std::fs::read_to_string("/proc/mounts")
+            .map(|m| m.contains("/dev/mapper/") || m.contains("dm-"))
+            .unwrap_or(false);
+        Self::evaluate(secure_boot, tpm, luks)
     }
 }
 

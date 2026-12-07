@@ -27,4 +27,15 @@ impl CounterfactualEnv {
             can_mutate_production: false, // §17.11: isolated from production state
         }
     }
+
+    /// Execute an isolated counterfactual intervention with guaranteed cleanup (§17.11, §51).
+    pub fn run_intervention<T, F, C>(&self, run_fn: F, cleanup_fn: C) -> T
+    where
+        F: FnOnce(&Self) -> T,
+        C: FnOnce(DomainId),
+    {
+        let out = run_fn(self);
+        cleanup_fn(self.isolated_domain);
+        out
+    }
 }

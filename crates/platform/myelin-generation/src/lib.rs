@@ -22,7 +22,7 @@ pub struct Generation {
 }
 
 /// Authoritative generation registry (§14.2, INV-01).
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct GenerationManager {
     generations: HashMap<GenerationId, Generation>,
     active_generation: Option<GenerationId>,
@@ -96,5 +96,21 @@ impl GenerationManager {
 
     pub fn active(&self) -> Option<&Generation> {
         self.active_generation.and_then(|id| self.generations.get(&id))
+    }
+
+    pub fn save_to_file(&self, path: &std::path::Path) -> MyelinResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        }
+        let data = serde_json::to_vec_pretty(self).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        std::fs::write(path, data).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))
+    }
+
+    pub fn load_from_file(path: &std::path::Path) -> MyelinResult<Self> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let data = std::fs::read(path).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        serde_json::from_slice(&data).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))
     }
 }

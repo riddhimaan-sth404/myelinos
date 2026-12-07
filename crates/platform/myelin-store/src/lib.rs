@@ -5,7 +5,10 @@ use std::path::Path;
 
 use myelin_audit::{AuditChain, AuditEventEnvelope, EventAuthority};
 use myelin_domain::DomainRecord;
-use myelin_types::{CommandId, DomainId, ErrorClass, ExecutionId, MyelinError, MyelinResult, PrincipalId};
+use myelin_types::{
+    ArtifactId, CommandId, DomainId, ErrorClass, ExecutionId, GenerationId, MyelinError,
+    MyelinResult, PrincipalId, ProjectId, WorkspaceId,
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +27,19 @@ pub struct PlatformStore {
     conn: Connection,
 }
 
+/// Coordination metadata referring to objects owned by their platform services.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub id: ProjectId,
+    pub owner: PrincipalId,
+    pub name: String,
+    pub repositories: Vec<String>,
+    pub workspaces: Vec<WorkspaceId>,
+    pub environments: Vec<GenerationId>,
+    pub artifacts: Vec<ArtifactId>,
+    pub executions: Vec<ExecutionId>,
+}
+
 impl PlatformStore {
     /// Open or create a SQLite store at `path` with WAL mode and FULL durability.
     pub fn open(path: impl AsRef<Path>) -> MyelinResult<Self> {
@@ -37,7 +53,14 @@ impl PlatformStore {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> MyelinResult<Self> {
+    /// Inspect an existing database without creating it or migrating its schema.
+    pub fn open_read_only(path: impl AsRef<Path>) -> MyelinResult<Self> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sqlite_err)?;
+        Ok(Self { conn })
+    }
+
+    fn init(mut conn: Connection) -> MyelinResult<Self> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -45,10 +68,11 @@ impl PlatformStore {
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS audit_events (
-                sequence INTEGER PRIMARY KEY,
+                sequence INTEGER NOT NULL,
                 authority TEXT NOT NULL,
                 event_id TEXT NOT NULL UNIQUE,
-                envelope_json TEXT NOT NULL
+                envelope_json TEXT NOT NULL,
+                PRIMARY KEY (authority, sequence)
             );
 
             CREATE TABLE IF NOT EXISTS outbox (
@@ -60,6 +84,17 @@ impl PlatformStore {
             CREATE TABLE IF NOT EXISTS domains (
                 domain_id TEXT PRIMARY KEY,
                 record_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS projects (
+                project_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                record_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS projects_by_owner ON projects(owner_id, project_id);
+            CREATE TABLE IF NOT EXISTS local_project_principals (
+                uid INTEGER PRIMARY KEY,
+                principal_id TEXT NOT NULL UNIQUE
             );
 
             CREATE TABLE IF NOT EXISTS commands (
@@ -83,6 +118,26 @@ impl PlatformStore {
         )
         .map_err(sqlite_err)?;
 
+        // Earlier stores used one sequence counter for both independent chains.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sqlite_err)?;
+        let legacy: bool = tx.query_row(
+            "SELECT pk = 0 FROM pragma_table_info('audit_events') WHERE name = 'authority'",
+            [], |row| row.get(0),
+        ).map_err(sqlite_err)?;
+        if legacy {
+            tx.execute_batch(
+                "CREATE TABLE audit_events_v2 (
+                    sequence INTEGER NOT NULL, authority TEXT NOT NULL,
+                    event_id TEXT NOT NULL UNIQUE, envelope_json TEXT NOT NULL,
+                    PRIMARY KEY (authority, sequence)
+                 );
+                 INSERT INTO audit_events_v2 (sequence, authority, event_id, envelope_json)
+                    SELECT sequence, authority, event_id, envelope_json FROM audit_events;
+                 DROP TABLE audit_events;
+                 ALTER TABLE audit_events_v2 RENAME TO audit_events;"
+            ).map_err(sqlite_err)?;
+        }
+        tx.commit().map_err(sqlite_err)?;
         Ok(Self { conn })
     }
 
@@ -205,6 +260,74 @@ impl PlatformStore {
         }
     }
 
+    /// Resolve the authenticated local Unix account to a stable project principal.
+    pub fn local_project_principal(&self, uid: u32) -> MyelinResult<PrincipalId> {
+        let candidate = PrincipalId::new();
+        self.conn.execute(
+            "INSERT INTO local_project_principals (uid, principal_id)
+             VALUES (?1, ?2) ON CONFLICT(uid) DO NOTHING",
+            params![uid, candidate.as_uuid().to_string()],
+        ).map_err(sqlite_err)?;
+        let principal: String = self.conn.query_row(
+            "SELECT principal_id FROM local_project_principals WHERE uid = ?1",
+            params![uid], |row| row.get(0),
+        ).map_err(sqlite_err)?;
+        PrincipalId::parse(&principal).map_err(|err| {
+            MyelinError::new(ErrorClass::ArtifactIntegrityFailed, err.to_string())
+        })
+    }
+
+    /// Create a project after the platform has authenticated its owner.
+    pub fn insert_project(&self, project: &ProjectRecord) -> MyelinResult<()> {
+        if project.name.trim().is_empty() {
+            return Err(MyelinError::new(ErrorClass::InvalidInput, "project name is required"));
+        }
+        let count = self.conn.execute(
+            "INSERT INTO projects (project_id, owner_id, record_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO NOTHING",
+            params![project.id.to_string(), project.owner.to_string(), serde_json::to_string(project).map_err(json_err)?],
+        ).map_err(sqlite_err)?;
+        if count == 0 {
+            return Err(MyelinError::new(ErrorClass::ObjectConflict, "project already exists"));
+        }
+        Ok(())
+    }
+
+    /// Read projections scoped to the authenticated owner.
+    pub fn list_projects(&self, owner: PrincipalId) -> MyelinResult<Vec<ProjectRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT record_json FROM projects WHERE owner_id = ?1 ORDER BY project_id",
+        ).map_err(sqlite_err)?;
+        let rows = statement.query_map(params![owner.to_string()], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        rows.map(|row| serde_json::from_str(&row.map_err(sqlite_err)?).map_err(json_err))
+            .collect()
+    }
+
+    pub fn project_page(
+        &self,
+        owner: PrincipalId,
+        after: Option<ProjectId>,
+    ) -> MyelinResult<Vec<ProjectRecord>> {
+        let mut statement = self.conn.prepare(
+            "SELECT record_json FROM projects WHERE owner_id = ?1 AND project_id > ?2
+             ORDER BY project_id LIMIT 64",
+        ).map_err(sqlite_err)?;
+        let after = after.map(|id| id.to_string()).unwrap_or_default();
+        let rows = statement.query_map(params![owner.to_string(), after], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        rows.map(|row| serde_json::from_str(&row.map_err(sqlite_err)?).map_err(json_err))
+            .collect()
+    }
+
+    pub fn get_project(&self, owner: PrincipalId, id: ProjectId) -> MyelinResult<Option<ProjectRecord>> {
+        let raw: Option<String> = self.conn.query_row(
+            "SELECT record_json FROM projects WHERE owner_id = ?1 AND project_id = ?2",
+            params![owner.to_string(), id.to_string()], |row| row.get(0),
+        ).optional().map_err(sqlite_err)?;
+        raw.map(|raw| serde_json::from_str(&raw).map_err(json_err)).transpose()
+    }
+
     /// Reserve the key before any effect. Another worker or retry observes the
     /// receipt, including after a crash between dispatch and finalization.
     pub fn reserve_command(
@@ -297,4 +420,52 @@ fn sqlite_err(e: rusqlite::Error) -> MyelinError {
 
 fn json_err(e: serde_json::Error) -> MyelinError {
     MyelinError::new(ErrorClass::InvalidInput, format!("json error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use myelin_audit::PlatformEventKind;
+    use myelin_types::{CorrelationId, StateClass};
+
+    #[test]
+    fn project_index_is_owner_scoped() {
+        let store = PlatformStore::open_in_memory().unwrap();
+        let project = ProjectRecord {
+            id: ProjectId::new(),
+            owner: PrincipalId::new(),
+            name: "Myelin".into(),
+            repositories: Vec::new(),
+            workspaces: vec![WorkspaceId::new()],
+            environments: Vec::new(),
+            artifacts: Vec::new(),
+            executions: Vec::new(),
+        };
+        store.insert_project(&project).unwrap();
+        assert!(store.list_projects(PrincipalId::new()).unwrap().is_empty());
+        assert_eq!(store.list_projects(project.owner).unwrap(), vec![project.clone()]);
+        assert_eq!(store.insert_project(&project).unwrap_err().class, ErrorClass::ObjectConflict);
+    }
+
+    #[test]
+    fn legacy_audit_survives_independent_runtime_sequence() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE audit_events (sequence INTEGER PRIMARY KEY,
+            authority TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE, envelope_json TEXT NOT NULL)")
+            .unwrap();
+        let event = |authority| AuditChain::new(authority).append(
+            PlatformEventKind::ExecutionStarted, CorrelationId::new(), StateClass::Domain,
+            serde_json::json!({}),
+        ).unwrap();
+        let platform = event(EventAuthority::PlatformAudit);
+        conn.execute("INSERT INTO audit_events VALUES (1, 'PlatformAudit', ?1, ?2)",
+            params![platform.event_id.to_string(), serde_json::to_string(&platform).unwrap()]).unwrap();
+        let mut store = PlatformStore::init(conn).unwrap();
+        let runtime = event(EventAuthority::RuntimeEvents);
+        store.append_event(&runtime).unwrap();
+        for expected in [platform, runtime] {
+            let chain = store.load_audit_chain(expected.authority).unwrap();
+            assert_eq!(chain.records(), &[expected]);
+        }
+    }
 }

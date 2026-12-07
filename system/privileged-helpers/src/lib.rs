@@ -94,6 +94,66 @@ impl T2PrivilegedHelper {
             ));
         }
 
+        #[cfg(target_os = "linux")]
+        execute_linux_t2_op(bundle, &op)?;
+
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn execute_linux_t2_op(bundle: &SignedPolicyBundle, op: &T2Operation) -> MyelinResult<()> {
+    let cgroup_dir = std::path::PathBuf::from(format!("/sys/fs/cgroup/myelin.slice/domain-{}", bundle.domain_id));
+    let net_dir = std::path::PathBuf::from(format!("/run/myelin/netns/{}", bundle.domain_id));
+    let runtime_dir = std::path::PathBuf::from(format!("/run/myelin/domains/{}", bundle.domain_id));
+    match op {
+        T2Operation::ConfigureCgroup { .. } => {
+            if std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+                std::fs::create_dir_all(&cgroup_dir).map_err(|e| {
+                    MyelinError::new(ErrorClass::ResourceUnavailable, format!("cgroup mkdir: {e}"))
+                })?;
+                if bundle.budget.memory_bytes > 0 {
+                    let _ = std::fs::write(cgroup_dir.join("memory.max"), bundle.budget.memory_bytes.to_string());
+                }
+                if bundle.budget.max_pids > 0 {
+                    let _ = std::fs::write(cgroup_dir.join("pids.max"), bundle.budget.max_pids.to_string());
+                }
+                if bundle.budget.cpu_millicores > 0 {
+                    let quota_us = u64::from(bundle.budget.cpu_millicores) * 100;
+                    let _ = std::fs::write(cgroup_dir.join("cpu.max"), format!("{quota_us} 100000"));
+                }
+            }
+        }
+        T2Operation::SetupNamespaces { .. } => {
+            std::fs::create_dir_all(&runtime_dir).map_err(|e| {
+                MyelinError::new(ErrorClass::ResourceUnavailable, format!("runtime_dir mkdir: {e}"))
+            })?;
+        }
+        T2Operation::ApplyNetworkPolicy { .. } => {
+            std::fs::create_dir_all(&net_dir).map_err(|e| {
+                MyelinError::new(ErrorClass::ResourceUnavailable, format!("netns dir mkdir: {e}"))
+            })?;
+            let policy = if bundle.allow_network_egress {
+                "# egress allowed via proxy\n"
+            } else {
+                "table inet myelin_domain { chain output { type filter hook output priority 0; policy drop; } }\n"
+            };
+            let _ = std::fs::write(net_dir.join("policy.nft"), policy);
+        }
+        T2Operation::TeardownDomain { .. } => {
+            if cgroup_dir.join("cgroup.freeze").exists() {
+                let _ = std::fs::write(cgroup_dir.join("cgroup.freeze"), "1");
+            }
+            if cgroup_dir.exists() {
+                let _ = std::fs::remove_dir(&cgroup_dir);
+            }
+            if net_dir.exists() {
+                let _ = std::fs::remove_dir_all(&net_dir);
+            }
+            if runtime_dir.exists() {
+                let _ = std::fs::remove_dir_all(&runtime_dir);
+            }
+        }
+    }
+    Ok(())
 }

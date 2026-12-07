@@ -1,0 +1,427 @@
+//! Unified MyelinOS Package Manager wrapping `libalpm` (Arch repos) + AUR
+//! into the canonical content-addressed immutable store (§13.1–13.3, §46).
+
+pub mod alpm_ffi;
+pub mod aur;
+pub mod mirror;
+pub mod store;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use alpm_ffi::{AlpmClient, ArchPackageMeta, DEFAULT_ARCH_MIRROR};
+use mirror::{download_jobs, fastest_mirror};
+use aur::{
+    AurPackageMeta, download_file_with_progress, fetch_aur_snapshot, info_aur, search_aur,
+};
+use myelin_generation::Generation;
+use myelin_package::PackageLayer;
+use myelin_types::{ErrorClass, GenerationId, MyelinError, MyelinResult};
+use serde::{Deserialize, Serialize};
+use store::{
+    DEFAULT_PLATFORM_DB, DEFAULT_STORE_ROOT, ImmutableStore, ProfileState, StoreVerificationReport,
+    StoredPackage,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnifiedPackage {
+    Arch(ArchPackageMeta),
+    Aur(AurPackageMeta),
+}
+
+impl UnifiedPackage {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Arch(a) => &a.name,
+            Self::Aur(a) => &a.name,
+        }
+    }
+
+    pub fn version(&self) -> &str {
+        match self {
+            Self::Arch(a) => &a.version,
+            Self::Aur(a) => &a.version,
+        }
+    }
+
+    pub fn description(&self) -> &str {
+        match self {
+            Self::Arch(a) => &a.description,
+            Self::Aur(a) => &a.description,
+        }
+    }
+
+    pub fn source_label(&self) -> String {
+        match self {
+            Self::Arch(a) => format!("arch:{}", a.repo),
+            Self::Aur(_) => "aur".to_string(),
+        }
+    }
+
+    pub fn depends(&self) -> &[String] {
+        match self {
+            Self::Arch(a) => &a.depends,
+            Self::Aur(a) => &a.depends,
+        }
+    }
+}
+
+pub struct PackageManager {
+    store: ImmutableStore,
+    mirror: String,
+    repos: Vec<String>,
+}
+
+impl PackageManager {
+    pub fn open_default() -> MyelinResult<Self> {
+        let store = std::env::var("MYELIN_STORE_ROOT")
+            .unwrap_or_else(|_| DEFAULT_STORE_ROOT.to_string());
+        let db = std::env::var("MYELIN_PLATFORM_DB")
+            .unwrap_or_else(|_| DEFAULT_PLATFORM_DB.to_string());
+        Self::open(store, db)
+    }
+
+    pub fn open(store_root: impl AsRef<Path>, db_path: impl AsRef<Path>) -> MyelinResult<Self> {
+        let store = ImmutableStore::open(store_root, db_path)?;
+        Ok(Self {
+            store,
+            mirror: DEFAULT_ARCH_MIRROR.to_string(),
+            repos: vec!["core".into(), "extra".into(), "multilib".into()],
+        })
+    }
+
+    pub fn store(&self) -> &ImmutableStore {
+        &self.store
+    }
+
+    fn open_alpm(&self) -> MyelinResult<AlpmClient> {
+        self.open_alpm_with(&self.mirror)
+    }
+
+    fn open_alpm_with(&self, mirror: &str) -> MyelinResult<AlpmClient> {
+        let dbpath = self.store.alpm_db_path();
+        let mut client = AlpmClient::open(
+            &self.store.root().to_string_lossy(),
+            &dbpath.to_string_lossy(),
+        )?;
+        for repo in &self.repos {
+            client.register_syncdb(repo, mirror)?;
+        }
+        Ok(client)
+    }
+
+    /// Mirror used for bulk transfers: explicit override, cached ranking, or
+    /// the built-in default. Ranking is cached, so repeat calls are cheap.
+    fn best_mirror(&self) -> String {
+        fastest_mirror()
+    }
+
+    pub fn sync_arch_repos(&self, force: bool) -> MyelinResult<()> {
+        let mirror = self.best_mirror();
+        if std::env::var_os("MYELIN_PROGRESS").is_some() {
+            eprintln!("Syncing repositories from {mirror}");
+        }
+        let mut client = self.open_alpm_with(&mirror)?;
+        client.sync(force)
+    }
+
+    pub fn search(&self, query: &str) -> MyelinResult<Vec<UnifiedPackage>> {
+        let mut out = Vec::new();
+        if let Ok(client) = self.open_alpm()
+            && let Ok(arch_hits) = client.search(query)
+        {
+            out.extend(arch_hits.into_iter().map(UnifiedPackage::Arch));
+        }
+        if let Ok(aur_hits) = search_aur(query) {
+            out.extend(aur_hits.into_iter().map(UnifiedPackage::Aur));
+        }
+        Ok(out)
+    }
+
+    pub fn info(&self, pkg_name: &str) -> MyelinResult<UnifiedPackage> {
+        if let Ok(client) = self.open_alpm() {
+            if let Ok(Some(pkg)) = client.get_pkg(pkg_name) {
+                return Ok(UnifiedPackage::Arch(pkg));
+            }
+            if let Ok(Some(pkg)) = client.find_satisfier(pkg_name) {
+                return Ok(UnifiedPackage::Arch(pkg));
+            }
+        }
+        if let Some(aur_pkg) = info_aur(pkg_name)? {
+            return Ok(UnifiedPackage::Aur(aur_pkg));
+        }
+        Err(MyelinError::new(
+            ErrorClass::ObjectNotFound,
+            format!("package {pkg_name} not found in Arch repos or AUR"),
+        ))
+    }
+
+    /// Resolve dependencies across both Arch repos and AUR in topological order.
+    pub fn resolve_dependencies<F>(&self, root_pkg: &str, mut lookup: F) -> MyelinResult<Vec<UnifiedPackage>>
+    where
+        F: FnMut(&str) -> MyelinResult<UnifiedPackage>,
+    {
+        let mut visited = HashSet::new();
+        let mut order = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(root_pkg.to_string());
+
+        while let Some(name) = queue.pop_front() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let pkg = lookup(&name)?;
+            for dep in pkg.depends() {
+                if !visited.contains(dep) {
+                    queue.push_back(dep.clone());
+                }
+            }
+            order.push(pkg);
+        }
+        order.reverse();
+        Ok(order)
+    }
+
+    /// Install a package and its dependencies (from Arch repo or AUR) into an isolated profile.
+    pub fn install(
+        &self,
+        pkg_name: &str,
+        profile_name: &str,
+        layer: PackageLayer,
+    ) -> MyelinResult<(StoredPackage, Generation)> {
+        ImmutableStore::ensure_mutable_layer(layer)?;
+        let mirror = self.best_mirror();
+        let client = self.open_alpm_with(&mirror).ok();
+        let existing = self.store.load_or_init_profile(profile_name, layer)?;
+        let plan = self.resolve_dependencies(pkg_name, |dep| {
+            if let Some(ref c) = client {
+                if let Ok(Some(p)) = c.get_pkg(dep) {
+                    return Ok(UnifiedPackage::Arch(p));
+                }
+                if let Ok(Some(p)) = c.find_satisfier(dep) {
+                    return Ok(UnifiedPackage::Arch(p));
+                }
+            }
+            self.info(dep)
+        })?;
+
+        let total = plan.len();
+        let show_progress = std::env::var_os("MYELIN_PROGRESS").is_some();
+        // Network transfers run concurrently; store writes stay serialised.
+        let mut prefetched = self.prefetch_arch(&plan, &existing, &mirror, total)?;
+        let mut last_result = None;
+        for (idx, pkg) in plan.into_iter().enumerate() {
+            if let Some(already) = existing.packages.get(pkg.name()) {
+                if show_progress {
+                    eprintln!("MYELIN_DL {}/{} {} {} 100", idx + 1, total, pkg.name(), pkg.version());
+                }
+                if last_result.is_none() {
+                    let gens = self.generations()?;
+                    if let Some(g) = gens.last().cloned() {
+                        last_result = Some((already.clone(), g));
+                    }
+                }
+                continue;
+            }
+            last_result = Some(match pkg {
+                UnifiedPackage::Arch(arch) => {
+                    let path = prefetched.remove(&idx).ok_or_else(|| {
+                        MyelinError::new(
+                            ErrorClass::ResourceUnavailable,
+                            format!("download for {} was not prepared", arch.name),
+                        )
+                    })?;
+                    let bytes = std::fs::read(&path).map_err(|e| {
+                        MyelinError::new(ErrorClass::ResourceUnavailable, format!("{e}"))
+                    })?;
+                    let _ = std::fs::remove_file(&path);
+                    self.store.install_to_profile(
+                        profile_name,
+                        layer,
+                        &arch.name,
+                        &arch.version,
+                        &format!("arch:{}", arch.repo),
+                        &bytes,
+                        Some(&arch.sha256sum),
+                        arch.depends,
+                    )?
+                }
+                UnifiedPackage::Aur(aur_pkg) => {
+                    let snap_dir = fetch_aur_snapshot(&aur_pkg, &self.store.aur_src_dir())?;
+                    let srcinfo_path = snap_dir.join(".SRCINFO");
+                    let payload = if srcinfo_path.exists() {
+                        std::fs::read(&srcinfo_path).map_err(|e| {
+                            MyelinError::new(ErrorClass::ResourceUnavailable, format!("{e}"))
+                        })?
+                    } else {
+                        serde_json::to_vec_pretty(&aur_pkg).unwrap()
+                    };
+                    self.store.install_to_profile(
+                        profile_name,
+                        layer,
+                        &aur_pkg.name,
+                        &aur_pkg.version,
+                        "aur",
+                        &payload,
+                        None,
+                        aur_pkg.depends,
+                    )?
+                }
+            });
+        }
+        last_result.ok_or_else(|| {
+            MyelinError::new(
+                ErrorClass::ObjectNotFound,
+                format!("no packages resolved for {pkg_name}"),
+            )
+        })
+    }
+
+    /// Download every missing Arch package concurrently before installing.
+    fn prefetch_arch(
+        &self,
+        plan: &[UnifiedPackage],
+        existing: &ProfileState,
+        mirror: &str,
+        total: usize,
+    ) -> MyelinResult<HashMap<usize, PathBuf>> {
+        let jobs: Vec<(usize, ArchPackageMeta)> = plan
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, pkg)| match pkg {
+                UnifiedPackage::Arch(arch) if !existing.packages.contains_key(&arch.name) => {
+                    Some((idx, arch.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if jobs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let show_progress = std::env::var_os("MYELIN_PROGRESS").is_some();
+        let tmp_dir = self.store.root().join("alpm/cache");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let workers = download_jobs().min(jobs.len());
+        let queue = Mutex::new(jobs);
+        let done: Mutex<HashMap<usize, PathBuf>> = Mutex::new(HashMap::new());
+        let errors: Mutex<Vec<MyelinError>> = Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let Some((idx, arch)) = queue.lock().unwrap().pop() else {
+                            break;
+                        };
+                        let url = format!("{mirror}/{}/os/x86_64/{}", arch.repo, arch.filename);
+                        let tmp_file = tmp_dir.join(format!("{}.part", arch.filename));
+                        if show_progress {
+                            eprintln!(
+                                "MYELIN_DL {}/{} {} {} 0",
+                                idx + 1,
+                                total,
+                                arch.name,
+                                arch.version
+                            );
+                        }
+                        let mut last_pct: Option<u16> = None;
+                        let result = download_file_with_progress(&url, &tmp_file, |pct| {
+                            if show_progress
+                                && last_pct.is_none_or(|p| pct == 100 || pct >= p + 2)
+                            {
+                                last_pct = Some(pct);
+                                eprintln!(
+                                    "MYELIN_DL {}/{} {} {} {pct}",
+                                    idx + 1,
+                                    total,
+                                    arch.name,
+                                    arch.version
+                                );
+                            }
+                        });
+                        match result {
+                            Ok(()) => {
+                                done.lock().unwrap().insert(idx, tmp_file);
+                            }
+                            Err(error) => errors.lock().unwrap().push(error),
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(error) = errors.into_inner().unwrap().into_iter().next() {
+            return Err(error);
+        }
+        Ok(done.into_inner().unwrap())
+    }
+
+    pub fn remove(&self, pkg_name: &str, profile_name: &str) -> MyelinResult<Generation> {
+        self.store.remove_from_profile(profile_name, pkg_name)
+    }
+
+    pub fn list_profile(&self, profile_name: &str) -> MyelinResult<ProfileState> {
+        self.store.load_or_init_profile(profile_name, PackageLayer::UserApp)
+    }
+
+    pub fn generations(&self) -> MyelinResult<Vec<Generation>> {
+        self.store.list_generations()
+    }
+
+    pub fn rollback(&self, gen_id: GenerationId, profile_name: &str) -> MyelinResult<Generation> {
+        self.store.rollback(gen_id, profile_name)
+    }
+
+    pub fn verify_store(&self) -> MyelinResult<StoreVerificationReport> {
+        self.store.verify_store()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_dependency_resolution_spans_arch_and_aur() {
+        let tmp = std::env::temp_dir().join(format!("myelin-pkgmgr-test-{}", uuid::Uuid::now_v7()));
+        let mgr = PackageManager::open(tmp.join("store"), tmp.join("platform.db")).unwrap();
+
+        let resolved = mgr
+            .resolve_dependencies("yay", |name| match name {
+                "yay" => Ok(UnifiedPackage::Aur(AurPackageMeta {
+                    name: "yay".into(),
+                    package_base: "yay".into(),
+                    version: "12.4.2-1".into(),
+                    description: "AUR helper".into(),
+                    url_path: "/cgit/aur.git/snapshot/yay.tar.gz".into(),
+                    maintainer: None,
+                    num_votes: 100,
+                    depends: vec!["git".into()],
+                    make_depends: vec![],
+                })),
+                "git" => Ok(UnifiedPackage::Arch(ArchPackageMeta {
+                    repo: "extra".into(),
+                    name: "git".into(),
+                    version: "2.48.1-1".into(),
+                    description: "SCM".into(),
+                    filename: "git-2.48.1-1-x86_64.pkg.tar.zst".into(),
+                    sha256sum: String::new(),
+                    depends: vec![],
+                })),
+                other => Err(MyelinError::new(
+                    ErrorClass::ObjectNotFound,
+                    format!("missing {other}"),
+                )),
+            })
+            .unwrap();
+
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].name(), "git");
+        assert_eq!(resolved[0].source_label(), "arch:extra");
+        assert_eq!(resolved[1].name(), "yay");
+        assert_eq!(resolved[1].source_label(), "aur");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

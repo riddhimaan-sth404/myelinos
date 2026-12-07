@@ -120,4 +120,21 @@ impl EnvironmentManager {
             MyelinError::new(ErrorClass::ObjectNotFound, "environment not found")
         })
     }
+
+    pub fn save_to_file(&self, path: &std::path::Path) -> MyelinResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        }
+        let data = serde_json::to_vec_pretty(&self.environments).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        std::fs::write(path, data).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))
+    }
+
+    pub fn load_from_file(path: &std::path::Path) -> MyelinResult<Self> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let data = std::fs::read(path).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        let environments = serde_json::from_slice(&data).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        Ok(Self { environments })
+    }
 }

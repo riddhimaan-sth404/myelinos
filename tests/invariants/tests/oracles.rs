@@ -515,6 +515,12 @@ fn partial_failure_and_domain_lost_visible() {
 
     // Simulate OS-level crash/loss of the Domain
     backend.simulate_domain_lost(dom.id);
+    let mut draft = myelin_domain::DomainManager::from_records(vec![dom.clone()]);
+    let failed_commit = draft.reconcile_and_commit(&backend, dom.id, |_, _| {
+        Err(myelin_types::MyelinError::new(ErrorClass::RecoveryRequired, "injected commit failure"))
+    });
+    assert!(failed_commit.is_err());
+    assert_eq!(draft.get(dom.id).unwrap(), &dom);
 
     let ApiResponse::Reconciled { domain, outcome } = daemon
         .handle_request(ApiRequest {
@@ -537,6 +543,31 @@ fn partial_failure_and_domain_lost_visible() {
 
     assert_eq!(outcome, ReconciliationOutcome::DomainLostRecorded);
     assert_eq!(domain.actual_state, DomainState::Degraded);
+    assert!(domain.generation > dom.generation);
+    // Recreate the persisted pre-crash state in a separate database, as if the
+    // daemon had stopped before it could service ReconcileDomain.
+    let mut interrupted = PlatformStore::open_in_memory().unwrap();
+    let mut before_crash = AuditChain::new(EventAuthority::PlatformAudit);
+    let event = before_crash.append(
+        PlatformEventKind::DomainReady, CorrelationId::new(), StateClass::Domain,
+        serde_json::json!({ "domain_id": dom.id }),
+    ).unwrap();
+    interrupted.commit_domain_and_event(&dom, &event).unwrap();
+    let restarted = MyelinDaemon::new(
+        myelin_linux_backend::LinuxDomainBackend::new(),
+        interrupted,
+    ).unwrap();
+    let recovered = restarted.store.get_domain(dom.id).unwrap().unwrap();
+    assert_eq!(recovered.actual_state, DomainState::Degraded);
+    assert_eq!(recovered.generation, dom.generation.next());
+    assert!(recovered.last_canary.is_none());
+    assert_eq!(restarted.audit.records()[1].event_type, PlatformEventKind::DomainLost);
+    let restarted = MyelinDaemon::new(
+        myelin_linux_backend::LinuxDomainBackend::new(),
+        restarted.store,
+    ).unwrap();
+    assert_eq!(restarted.audit.len(), 2);
+    assert_eq!(restarted.store.get_domain(dom.id).unwrap(), Some(recovered));
 }
 
 /// INV-22 & INV-23: Missing controls are refused or explicitly degraded, never falsely enforced.

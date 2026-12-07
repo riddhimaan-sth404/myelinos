@@ -10,4 +10,5 @@ myelin-types.workspace = true
 myelin-core.workspace = true
 myelin-artifact.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true

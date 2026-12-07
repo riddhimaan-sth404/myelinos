@@ -109,4 +109,38 @@ impl Organization {
             }
         }
     }
+
+    pub fn transition_contract(
+        &mut self,
+        contract_id: ContractId,
+        next: ContractStatus,
+    ) -> MyelinResult<&Contract> {
+        let c = self.contracts.get_mut(&contract_id).ok_or_else(|| {
+            MyelinError::new(ErrorClass::ObjectNotFound, "contract not found")
+        })?;
+        let allowed = matches!(
+            (c.status, next),
+            (ContractStatus::Proposed, ContractStatus::Active | ContractStatus::Cancelled)
+                | (ContractStatus::Active, ContractStatus::Completed | ContractStatus::Failed | ContractStatus::Cancelled | ContractStatus::Revoked)
+        );
+        if !allowed {
+            return Err(MyelinError::new(
+                ErrorClass::InvalidTransition,
+                format!("invalid contract transition {:?} -> {:?}", c.status, next),
+            ));
+        }
+        c.status = next;
+        Ok(c)
+    }
+
+    pub fn expire_overdue_contracts(&mut self, now: DateTime<Utc>) -> usize {
+        let mut count = 0;
+        for c in self.contracts.values_mut() {
+            if c.status == ContractStatus::Active && now > c.deadline {
+                c.status = ContractStatus::Failed;
+                count += 1;
+            }
+        }
+        count
+    }
 }

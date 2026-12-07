@@ -31,7 +31,7 @@ pub struct MemoryItem {
 }
 
 /// Provenance-aware knowledge store (§17.7).
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct MemoryStore {
     items: HashMap<Uuid, MemoryItem>,
 }
@@ -93,5 +93,73 @@ impl MemoryStore {
             .collect();
         matches.sort_by_key(|m| m.recorded_at);
         matches
+    }
+
+    /// Record a superseding memory item linked to `prior_id` (§17.7).
+    pub fn supersede(
+        &mut self,
+        prior_id: Uuid,
+        key: impl Into<String>,
+        value: impl Into<String>,
+        source_kind: MemorySourceKind,
+        trust: TrustClass,
+        requested_confidence: f32,
+        provenance_events: Vec<EventId>,
+    ) -> MyelinResult<MemoryItem> {
+        if !self.items.contains_key(&prior_id) {
+            return Err(MyelinError::new(
+                ErrorClass::ObjectNotFound,
+                "prior memory item not found for supersession",
+            ));
+        }
+        let mut item = self.write(key, value, source_kind, trust, requested_confidence, provenance_events);
+        item.supersedes = Some(prior_id);
+        self.items.insert(item.id, item.clone());
+        Ok(item)
+    }
+
+    /// Keyword/relevance search with exponential age decay and exclusion of superseded items (§17.7, §49).
+    pub fn search(&self, query: &str, now: DateTime<Utc>, half_life_days: f32) -> Vec<(&MemoryItem, f32)> {
+        let superseded: std::collections::HashSet<Uuid> =
+            self.items.values().filter_map(|m| m.supersedes).collect();
+        let q_lower = query.to_ascii_lowercase();
+        let terms: Vec<&str> = q_lower.split_whitespace().collect();
+        let mut scored = Vec::new();
+        for item in self.items.values() {
+            if superseded.contains(&item.id) {
+                continue;
+            }
+            let hay = format!("{} {}", item.key, item.value).to_ascii_lowercase();
+            let hits = terms.iter().filter(|t| hay.contains(**t)).count();
+            if !terms.is_empty() && hits == 0 {
+                continue;
+            }
+            let age_days = (now - item.recorded_at).num_seconds().max(0) as f32 / 86_400.0;
+            let decay = if half_life_days > 0.0 {
+                0.5f32.powf(age_days / half_life_days)
+            } else {
+                1.0
+            };
+            let score = item.confidence * decay * (1.0 + hits as f32);
+            scored.push((item, score));
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored
+    }
+
+    pub fn save_to_file(&self, path: &std::path::Path) -> MyelinResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        }
+        let data = serde_json::to_vec_pretty(self).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        std::fs::write(path, data).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))
+    }
+
+    pub fn load_from_file(path: &std::path::Path) -> MyelinResult<Self> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let data = std::fs::read(path).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        serde_json::from_slice(&data).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))
     }
 }

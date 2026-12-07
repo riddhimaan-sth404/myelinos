@@ -36,9 +36,11 @@ wsl -d MyelinOS --cd / -- myelin daemon-status --json
 
 The VM boots the generated kernel. WSL supplies its own kernel and mounts the imported filesystem.
 
-## Build the two-stage installer ISO
+## Build the installer ISO
 
-The ISO targets x86-64 systems booted in UEFI mode with Secure Boot disabled. The first stage uses a text console, creates GPT and ext4 filesystems on a blank disk, and installs the LFS system and an EFI bootloader. It shows the disk and requires typing its full path as part of the confirmation. After restart, sign in to GNOME to open the second stage. The initial setup app saves a device nickname for that account.
+The ISO targets x86-64 systems booted in UEFI mode with Secure Boot disabled. It boots into a minimal live session that runs only the GTK4 installer (a kiosk compositor, no desktop shell): choose the disk, confirm it by typing its device path, create the account and configure the desktop, then install. The installer partitions the disk, copies the LFS system, creates the user account and installs the EFI bootloader in one flow. Press Shift+F10 in the live session for a debug terminal.
+
+The live environment needs `cage`, `foot`, GTK 4, PyGObject and Mesa on the build host (for example `cage`, `foot`, `foot-terminfo`, `python3-gi`, `gir1.2-gtk-4.0`, `adwaita-icon-theme` and `libgl1-mesa-dri` on Ubuntu). The build fails with a clear message if one of them is missing.
 
 Build on a dedicated x86-64 Linux machine or VM. On Ubuntu or Debian, install the ISO tools `busybox-static`, `binutils`, `cpio`, `dosfstools`, `e2fsprogs`, `grub-common`, `grub-efi-amd64-bin`, `mtools`, `util-linux`, `xorriso`, and `zstd` alongside the LFS build prerequisites. The ISO copies only the installer tools and their libraries into RAM. It streams the compressed desktop filesystem from the boot medium.
 

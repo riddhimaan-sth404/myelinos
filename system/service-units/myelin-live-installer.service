@@ -1,0 +1,21 @@
+[Unit]
+Description=MyelinOS live GTK installer session
+After=systemd-udev-settle.service systemd-user-sessions.service
+Before=getty@tty1.service
+Conflicts=getty@tty1.service
+ConditionPathExists=/usr/libexec/myelin-installer.py
+ConditionVirtualization=!wsl
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/myelin-live-session
+Restart=on-failure
+RestartSec=3
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+
+[Install]
+WantedBy=multi-user.target

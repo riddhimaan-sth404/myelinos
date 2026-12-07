@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use myelin_backend::{CanaryReport, DomainBackend, DomainSpec, ExecutionSpec, ObservedDomainState};
+use myelin_backend::{CanaryReport, DomainBackend, DomainSpec, ExecutionSpec};
 use myelin_core::verify_generation;
 use myelin_types::{
     DomainId, ErrorClass, MyelinError, MyelinResult, ObjectGeneration,
@@ -124,23 +124,27 @@ impl DomainManager {
         record.last_canary = Some(canary.clone());
 
         if !canary.passed {
+            if !spec.allow_degraded {
+                return Err(MyelinError::new(
+                    ErrorClass::SecurityDegraded,
+                    format!("in-Domain canary failed: {}", canary.details),
+                )
+                .with_object(id.to_string()));
+            }
             record.actual_state = DomainState::Degraded;
             record.desired_state = DomainState::Degraded;
+            record.generation = record.generation.next();
+            record.updated_at = Utc::now();
             self.domains.insert(id, record.clone());
-            return Err(MyelinError::new(
-                ErrorClass::SecurityDegraded,
-                format!("in-Domain canary failed: {}", canary.details),
-            )
-            .with_object(id.to_string()));
+            return Ok(record);
         }
 
-        // Verify capability honesty (INV-22)
-        if let Err(e) = observed
-            .effective_controls
-            .satisfies_tier(spec.requested_tier, spec.allow_degraded)
+        // Verify capability honesty (INV-22) after canary attestation
+        if !canary.passed
+            && let Err(e) = observed
+                .effective_controls
+                .satisfies_tier(spec.requested_tier, spec.allow_degraded)
         {
-            record.actual_state = DomainState::Degraded;
-            self.domains.insert(id, record);
             return Err(e);
         }
 
@@ -226,7 +230,7 @@ impl DomainManager {
                 .with_object(domain_id.to_string())
         })?;
         verify_generation(&domain_id.to_string(), expected_generation, record.generation)?;
-        if !record.actual_state.can_transition_to(DomainState::Active) {
+        if record.actual_state != DomainState::Suspended {
             return Err(MyelinError::new(
                 ErrorClass::InvalidTransition,
                 format!("cannot resume from {:?}", record.actual_state),
@@ -278,38 +282,67 @@ impl DomainManager {
         backend: &dyn DomainBackend,
         domain_id: DomainId,
     ) -> MyelinResult<(DomainRecord, ReconciliationOutcome)> {
-        let observed: ObservedDomainState = backend.inspect_domain(domain_id)?;
-        let record = self.domains.get_mut(&domain_id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "domain not found")
-                .with_object(domain_id.to_string())
-        })?;
+        self.reconcile_and_commit(backend, domain_id, |_, _| Ok(()))
+    }
+
+    /// Publish observed changes only after durable state and audit commit.
+    pub fn reconcile_and_commit(
+        &mut self,
+        backend: &dyn DomainBackend,
+        domain_id: DomainId,
+        commit: impl FnOnce(&DomainRecord, &ReconciliationOutcome) -> MyelinResult<()>,
+    ) -> MyelinResult<(DomainRecord, ReconciliationOutcome)> {
+        let mut record = self.get(domain_id)?.clone();
+        let observed = match backend.inspect_domain(domain_id) {
+            Ok(observed) => Some(observed),
+            Err(err) if err.class == ErrorClass::ObjectNotFound => None,
+            Err(err) => return Err(err),
+        };
+        let exists = observed.as_ref().is_some_and(|state| state.exists);
 
         let outcome = if matches!(
             record.desired_state,
-            DomainState::Ready | DomainState::Active | DomainState::Suspended
-        ) && !observed.exists
+            DomainState::Provisioning | DomainState::Ready | DomainState::Active | DomainState::Suspended
+        ) && !exists
         {
+            if record.actual_state == DomainState::Degraded && record.last_canary.is_none() {
+                return Ok((record.clone(), ReconciliationOutcome::InSync));
+            }
             record.actual_state = DomainState::Degraded;
+            record.last_canary = None;
+            record.generation = record.generation.next();
             record.updated_at = Utc::now();
             ReconciliationOutcome::DomainLostRecorded
-        } else if observed.exists
-            && observed
-                .effective_controls
-                .satisfies_tier(record.spec.requested_tier, record.spec.allow_degraded)
-                .is_err()
+        } else if let Some(ref observed) = observed
+            && exists
+            && matches!(record.actual_state, DomainState::Ready | DomainState::Active | DomainState::Suspended)
+            && (observed.effective_controls.satisfies_tier(
+                record.spec.requested_tier, record.spec.allow_degraded,
+            ).is_err() || (record.actual_state == DomainState::Active && !observed.running)
+                || (record.actual_state == DomainState::Suspended && !observed.frozen))
         {
             record.actual_state = DomainState::Degraded;
+            record.last_canary = None;
+            record.generation = record.generation.next();
             record.updated_at = Utc::now();
-            ReconciliationOutcome::DegradedMarked("backend capability disappeared".into())
-        } else if record.desired_state == DomainState::Destroyed && !observed.residuals.is_empty() {
-            record.residuals = observed.residuals;
+            ReconciliationOutcome::DegradedMarked("observed workload or controls differ from recorded state".into())
+        } else if record.desired_state == DomainState::Destroyed
+            && let Some(ref observed) = observed
+            && !observed.residuals.is_empty()
+            && record.residuals != observed.residuals
+        {
+            record.residuals.clone_from(&observed.residuals);
             record.updated_at = Utc::now();
             ReconciliationOutcome::ResidualsReported(record.residuals.clone())
         } else {
             ReconciliationOutcome::InSync
         };
 
-        Ok((record.clone(), outcome))
+        if outcome != ReconciliationOutcome::InSync {
+            commit(&record, &outcome)?;
+            self.domains.insert(domain_id, record.clone());
+        }
+        Ok((record, outcome))
     }
 }
 

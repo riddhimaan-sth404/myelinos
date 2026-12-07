@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Set up MyelinOS
-Exec=/usr/bin/python3 /usr/libexec/myelin-setup.py
+Name=Apply MyelinOS Setup Choices
+Exec=/usr/bin/python3 /usr/libexec/myelin-apply-choices.py --user
 OnlyShowIn=GNOME;
 Terminal=false

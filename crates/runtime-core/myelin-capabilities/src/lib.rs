@@ -57,3 +57,44 @@ impl EscalationRequest {
         }
     }
 }
+
+/// Runtime lease sync & escalation client (§17.8, §48).
+#[derive(Default)]
+pub struct LeaseSyncClient {
+    pub active_leases: Vec<CapabilityLease>,
+    pub pending_escalations: Vec<EscalationRequest>,
+}
+
+impl LeaseSyncClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn submit_escalation(&mut self, req: EscalationRequest) -> Uuid {
+        let id = req.id;
+        self.pending_escalations.push(req);
+        id
+    }
+
+    pub fn approve_escalation(
+        &mut self,
+        escalation_id: Uuid,
+        issued_token: CapabilityToken,
+    ) -> Option<CapabilityLease> {
+        let pos = self.pending_escalations.iter().position(|e| e.id == escalation_id)?;
+        let mut esc = self.pending_escalations.remove(pos);
+        esc.approved = true;
+        let lease = CapabilityLease {
+            token: issued_token,
+            domain_id: None,
+            execution_id: esc.execution_id,
+        };
+        self.active_leases.push(lease.clone());
+        Some(lease)
+    }
+
+    pub fn prune_revoked(&mut self, current_epoch: myelin_types::RevocationEpoch) {
+        self.active_leases
+            .retain(|l| l.is_valid_now() && l.token.global_epoch == current_epoch);
+    }
+}

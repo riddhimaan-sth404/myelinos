@@ -68,4 +68,30 @@ impl EvidenceGraph {
         );
         id
     }
+
+    pub fn link_support(&mut self, claim_id: Uuid, evidence_id: Uuid) -> bool {
+        if self.evidence.contains_key(&evidence_id)
+            && let Some(claim) = self.claims.get_mut(&claim_id)
+        {
+            claim.supporting_evidence.push(evidence_id);
+            return true;
+        }
+        false
+    }
+
+    pub fn link_contradiction(&mut self, claim_id: Uuid, evidence_id: Uuid) -> bool {
+        if self.evidence.contains_key(&evidence_id)
+            && let Some(claim) = self.claims.get_mut(&claim_id)
+        {
+            claim.contradicting_evidence.push(evidence_id);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_claim_contested(&self, claim_id: Uuid) -> bool {
+        self.claims
+            .get(&claim_id)
+            .is_some_and(|c| !c.contradicting_evidence.is_empty())
+    }
 }

@@ -38,4 +38,15 @@ impl ReputationRecord {
             Some(pos / denom)
         }
     }
+
+    /// Time-decayed reputation score using exponential half-life (§17.9).
+    pub fn decayed_score(&self, age_days: f64, half_life_days: f64) -> Option<f64> {
+        let base = self.score()?;
+        let decay = if half_life_days > 0.0 && age_days > 0.0 {
+            0.5f64.powf(age_days / half_life_days)
+        } else {
+            1.0
+        };
+        Some(base * decay)
+    }
 }

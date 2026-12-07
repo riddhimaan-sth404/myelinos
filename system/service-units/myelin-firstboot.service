@@ -6,6 +6,7 @@ ConditionPathExists=!/var/lib/myelin/boot-capabilities.json
 [Service]
 Type=oneshot
 ExecStart=/bin/sh -c '/usr/bin/myelin probe --json > /var/lib/myelin/boot-capabilities.tmp && mv /var/lib/myelin/boot-capabilities.tmp /var/lib/myelin/boot-capabilities.json'
+ExecStart=/usr/bin/python3 /usr/libexec/myelin-apply-choices.py --system
 RemainAfterExit=yes
 
 [Install]

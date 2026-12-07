@@ -17,6 +17,7 @@ members = [
     "crates/platform/myelin-workspace",
     "crates/platform/myelin-artifact",
     "crates/platform/myelin-package",
+    "crates/platform/myelin-pkgmgr",
     "crates/platform/myelin-state",
     "crates/platform/myelin-generation",
     "crates/platform/myelin-transaction",
@@ -65,6 +66,7 @@ members = [
     # Integration & Invariant Tests (§31, §35, §56)
     "tests/invariants",
 ]
+exclude = ["build/myelin-installer"]
 
 [workspace.package]
 version = "0.1.0-alpha.0"
@@ -119,6 +121,7 @@ myelin-api = { path = "crates/platform/myelin-api" }
 myelin-workspace = { path = "crates/platform/myelin-workspace" }
 myelin-artifact = { path = "crates/platform/myelin-artifact" }
 myelin-package = { path = "crates/platform/myelin-package" }
+myelin-pkgmgr = { path = "crates/platform/myelin-pkgmgr" }
 myelin-state = { path = "crates/platform/myelin-state" }
 myelin-generation = { path = "crates/platform/myelin-generation" }
 myelin-transaction = { path = "crates/platform/myelin-transaction" }

@@ -195,3 +195,33 @@ pub fn diagnostics_socket() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "/run/myelin/status.sock".into())
 }
+
+/// Project requests carry no principal field. The server authenticates the Unix peer.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ProjectOperation {
+    Create { request_id: myelin_types::ProjectId, name: String },
+    List { after: Option<myelin_types::ProjectId> },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProjectRequest {
+    pub api_version: ApiVersion,
+    pub operation: ProjectOperation,
+}
+
+pub fn project_socket() -> std::path::PathBuf {
+    diagnostics_socket().with_file_name("projects.sock")
+}
+
+/// Client envelope sent over `platform.sock`; `myelind` binds `PeerCredentials` via `SO_PEERCRED`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformClientEnvelope {
+    pub schema_version: ApiVersion,
+    pub idempotency_key: Option<String>,
+    pub operation: PlatformOperation,
+    pub human_approved: bool,
+}
+
+pub fn platform_socket() -> std::path::PathBuf {
+    diagnostics_socket().with_file_name("platform.sock")
+}

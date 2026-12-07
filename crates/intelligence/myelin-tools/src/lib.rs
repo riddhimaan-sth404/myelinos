@@ -114,4 +114,23 @@ impl ToolRegistry {
 
         Ok(schema)
     }
+
+    /// Authorize and execute a tool call via a caller-supplied sandboxed handler (§18.2, §21).
+    pub fn execute_proposal<F>(
+        &mut self,
+        policy: &PolicyService,
+        auth: &AuthenticationContext,
+        token: &CapabilityToken,
+        target_domain: Option<DomainId>,
+        proposal: &ToolCallProposal,
+        handler: F,
+    ) -> MyelinResult<serde_json::Value>
+    where
+        F: FnOnce(&ToolSchema, &serde_json::Value) -> MyelinResult<serde_json::Value>,
+    {
+        let schema = self
+            .authorize_proposal(policy, auth, token, target_domain, proposal)?
+            .clone();
+        handler(&schema, &proposal.args)
+    }
 }

@@ -57,4 +57,17 @@ impl ContextBuilder {
             total_tokens,
         })
     }
+
+    /// Build context with deduplication by `source_id`, trust prioritization (highest trust first),
+    /// and optional exclusion of untrusted external items for quarantined readers (§18.2, §22).
+    pub fn build_prioritized(
+        &self,
+        mut candidates: Vec<ContextItem>,
+        allow_external: bool,
+    ) -> MyelinResult<ContextPackage> {
+        let mut seen = std::collections::HashSet::new();
+        candidates.retain(|c| (allow_external || c.trust != TrustClass::External) && seen.insert(c.source_id.clone()));
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.trust as u8));
+        self.build(candidates)
+    }
 }

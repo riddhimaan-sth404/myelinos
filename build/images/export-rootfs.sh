@@ -12,14 +12,32 @@ chroot "$root" /bin/sh -ec '
     sha256sum --quiet -c /usr/share/myelin/platform.sha256
 ' >&2
 kernel_excludes=()
-if [[ ${2:-} == --omit-kernel ]]; then
-    kernel_excludes=(
-        '--exclude=./boot/vmlinuz-*' '--exclude=./boot/config-*'
-        '--exclude=./boot/System.map-*' '--exclude=./usr/lib/modules' '--exclude=./lib/modules'
-    )
-fi
+store_excludes=()
+for arg in "${@:2}"; do
+    case "$arg" in
+        --omit-kernel)
+            kernel_excludes=(
+                '--exclude=./boot/vmlinuz-*' '--exclude=./boot/config-*'
+                '--exclude=./boot/System.map-*' '--exclude=./usr/lib/modules' '--exclude=./lib/modules'
+            )
+            ;;
+        --omit-store)
+            store_excludes=(
+                '--exclude=./var/lib/myelin/store/blobs/*'
+                '--exclude=./var/lib/myelin/store/packages/*'
+                '--exclude=./var/lib/myelin/store/profiles/desktop/*'
+                '--exclude=./var/lib/myelin/store/profiles/desktop.json'
+                '--exclude=./var/lib/myelin/store/generations/*'
+            )
+            ;;
+        *)
+            echo "Unknown export-rootfs option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
 exec tar -C "$root" --one-file-system --numeric-owner --xattrs --acls \
-    "${kernel_excludes[@]}" \
+    "${kernel_excludes[@]}" "${store_excludes[@]}" \
     --exclude=./sources --exclude=./jhalfs --exclude=./tools --exclude='./dev/*' \
     --exclude='./proc/*' --exclude='./sys/*' --exclude='./run/*' --exclude='./tmp/*' \
     --exclude='./var/tmp/*' --exclude=./etc/machine-id --exclude=./var/lib/dbus/machine-id \

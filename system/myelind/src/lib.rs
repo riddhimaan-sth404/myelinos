@@ -8,13 +8,13 @@ use std::collections::HashMap;
 use myelin_api::{ApiRequest, ApiResponse, PlatformOperation};
 use myelin_audit::{AuditChain, EventAuthority, PlatformEventKind};
 use myelin_backend::DomainBackend;
-use myelin_domain::DomainManager;
+use myelin_domain::{DomainManager, DomainRecord, ReconciliationOutcome};
 use myelin_identity::{AuthenticationContext, Principal};
 use myelin_policy::{CapabilityOp, PolicyService};
 use myelin_privileged_helpers::{T2Operation, T2PrivilegedHelper};
 use myelin_store::PlatformStore;
 use myelin_types::{
-    ErrorClass, MyelinError, MyelinResult, PrincipalId, PrivilegeTier, StateClass,
+    CorrelationId, DomainId, ErrorClass, MyelinError, MyelinResult, PrincipalId, PrivilegeTier, StateClass,
 };
 
 /// T0 Orchestrator facade (§7.3).
@@ -35,7 +35,7 @@ impl<B: DomainBackend> MyelinDaemon<B> {
         let loaded_domains = store.load_domains()?;
         let audit = store.load_audit_chain(EventAuthority::PlatformAudit)?;
 
-        Ok(Self {
+        let mut daemon = Self {
             backend,
             principals: HashMap::new(),
             policy,
@@ -43,6 +43,42 @@ impl<B: DomainBackend> MyelinDaemon<B> {
             domains: DomainManager::from_records(loaded_domains),
             audit,
             store,
+        };
+        let mut ids: Vec<_> = daemon.domains.list().iter().map(|record| record.id).collect();
+        ids.sort_unstable();
+        for id in ids {
+            daemon.reconcile_domain(id, CorrelationId::new())?;
+        }
+        Ok(daemon)
+    }
+
+    fn reconcile_domain(
+        &mut self,
+        id: DomainId,
+        correlation: CorrelationId,
+    ) -> MyelinResult<(DomainRecord, ReconciliationOutcome)> {
+        let audit = &mut self.audit;
+        let store = &mut self.store;
+        self.domains.reconcile_and_commit(&self.backend, id, |record, outcome| {
+            let kind = match outcome {
+                ReconciliationOutcome::DomainLostRecorded => PlatformEventKind::DomainLost,
+                ReconciliationOutcome::DegradedMarked(_) => PlatformEventKind::DomainDegraded,
+                _ => PlatformEventKind::BackendCapabilityChanged,
+            };
+            let mut updated_audit = audit.clone();
+            let event = updated_audit.append(
+                kind,
+                correlation,
+                StateClass::Domain,
+                serde_json::json!({
+                    "domain_id": record.id,
+                    "generation": record.generation.0,
+                    "outcome": format!("{outcome:?}"),
+                }),
+            )?;
+            store.commit_domain_and_event(record, &event)?;
+            *audit = updated_audit;
+            Ok(())
         })
     }
 
@@ -69,23 +105,38 @@ impl<B: DomainBackend> MyelinDaemon<B> {
             req.peer.clone(),
             req.execution_id,
         )?;
+        self.record_admission(
+            PlatformEventKind::PrincipalAuthenticated,
+            req.correlation_id,
+            serde_json::json!({ "principal_id": auth.principal_id, "request_id": req.request_id }),
+        )?;
 
         // Admission-time authorization (INV-04).
         if let Some(required_op) = req.operation.required_capability() {
             if let Err(err) = self.authorize_op(&auth, &req, required_op) {
-                let deny_evt = self.audit.append(
+                self.record_admission(
                     PlatformEventKind::AuthorizationDenied,
                     req.correlation_id,
-                    StateClass::System,
                     serde_json::json!({
                         "principal_id": req.principal_id,
+                        "request_id": req.request_id,
                         "op": format!("{required_op:?}"),
                         "reason": err.message,
                     }),
                 )?;
-                self.store.append_event(&deny_evt)?;
                 return Err(err);
             }
+            self.record_admission(
+                PlatformEventKind::AuthorizationGranted,
+                req.correlation_id,
+                serde_json::json!({
+                    "principal_id": auth.principal_id,
+                    "request_id": req.request_id,
+                    "op": format!("{required_op:?}"),
+                    "target_domain": req.operation.target_domain(),
+                    "grant_id": req.token.as_ref().map(|token| token.grant_id),
+                }),
+            )?;
         }
 
         // A cached response discloses the result of an authorized operation. Check
@@ -112,6 +163,19 @@ impl<B: DomainBackend> MyelinDaemon<B> {
         result
     }
 
+    fn record_admission(
+        &mut self,
+        kind: PlatformEventKind,
+        correlation: CorrelationId,
+        payload: serde_json::Value,
+    ) -> MyelinResult<()> {
+        let mut next = self.audit.clone();
+        let event = next.append(kind, correlation, StateClass::System, payload)?;
+        self.store.append_event(&event)?;
+        self.audit = next;
+        Ok(())
+    }
+
     fn authorize_and_dispatch(&mut self, auth: &AuthenticationContext, req: &ApiRequest) -> MyelinResult<ApiResponse> {
         // A database lock wait may have consumed the deadline or token lifetime.
         req.validate_envelope()?;
@@ -129,6 +193,15 @@ impl<B: DomainBackend> MyelinDaemon<B> {
         req: &ApiRequest,
         required_op: CapabilityOp,
     ) -> MyelinResult<()> {
+        if let PlatformOperation::CreateDomain { spec } = &req.operation
+            && spec.owner != auth.principal_id
+            && !spec.owner.as_uuid().is_nil()
+        {
+            return Err(MyelinError::new(
+                ErrorClass::Unauthorized,
+                "a Domain creation grant cannot assign ownership to another principal",
+            ).with_correlation(req.correlation_id));
+        }
         let token = req.token.as_ref().ok_or_else(|| {
             MyelinError::new(
                 ErrorClass::CapabilityMissing,
@@ -154,21 +227,39 @@ impl<B: DomainBackend> MyelinDaemon<B> {
                 Ok(ApiResponse::Capabilities(caps))
             }
             PlatformOperation::CreateDomain { spec } => {
-                let record = self.domains.create_and_prepare(&self.backend, spec.clone())?;
+                let mut bound_spec = spec.clone();
+                if bound_spec.owner.as_uuid().is_nil() {
+                    bound_spec.owner = req.principal_id;
+                }
+                let record = self.domains.create_and_prepare(&self.backend, bound_spec.clone())?;
                 // Compile T1 bundle and invoke T2 privileged helper (never direct T0->T2).
                 let caps = self.backend.probe_capabilities()?;
                 let bundle = self.policy.compile_policy_bundle(
                     record.id,
                     record.generation,
-                    spec.requested_tier,
-                    spec.budget.clone(),
-                    !matches!(spec.network_mode, myelin_backend::NetworkMode::DefaultDeny),
+                    bound_spec.requested_tier,
+                    bound_spec.budget.clone(),
+                    !matches!(bound_spec.network_mode, myelin_backend::NetworkMode::DefaultDeny),
                     caps.as_control_list(),
                 )?;
                 self.t2_helper.execute_typed_op(
                     PrivilegeTier::T1,
                     &bundle,
                     T2Operation::SetupNamespaces {
+                        domain_id: record.id,
+                    },
+                )?;
+                self.t2_helper.execute_typed_op(
+                    PrivilegeTier::T1,
+                    &bundle,
+                    T2Operation::ConfigureCgroup {
+                        domain_id: record.id,
+                    },
+                )?;
+                self.t2_helper.execute_typed_op(
+                    PrivilegeTier::T1,
+                    &bundle,
+                    T2Operation::ApplyNetworkPolicy {
                         domain_id: record.id,
                     },
                 )?;
@@ -180,7 +271,7 @@ impl<B: DomainBackend> MyelinDaemon<B> {
                     serde_json::json!({
                         "domain_id": record.id,
                         "generation": record.generation.0,
-                        "tier": format!("{:?}", spec.requested_tier),
+                        "tier": format!("{:?}", bound_spec.requested_tier),
                     }),
                 )?;
                 self.store.commit_domain_and_event(&record, &evt)?;
@@ -265,6 +356,24 @@ impl<B: DomainBackend> MyelinDaemon<B> {
                     *domain_id,
                     *expected_generation,
                 )?;
+                if let Ok(caps) = self.backend.probe_capabilities()
+                    && let Ok(bundle) = self.policy.compile_policy_bundle(
+                        record.id,
+                        record.generation,
+                        record.spec.requested_tier,
+                        record.spec.budget.clone(),
+                        false,
+                        caps.as_control_list(),
+                    )
+                {
+                    let _ = self.t2_helper.execute_typed_op(
+                        PrivilegeTier::T1,
+                        &bundle,
+                        T2Operation::TeardownDomain {
+                            domain_id: record.id,
+                        },
+                    );
+                }
                 let evt = self.audit.append(
                     PlatformEventKind::DomainDestroyed,
                     req.correlation_id,
@@ -278,26 +387,7 @@ impl<B: DomainBackend> MyelinDaemon<B> {
                 Ok(ApiResponse::Domain(record))
             }
             PlatformOperation::ReconcileDomain { domain_id } => {
-                let (record, outcome) = self.domains.reconcile(&self.backend, *domain_id)?;
-                let kind = match &outcome {
-                    myelin_domain::ReconciliationOutcome::DomainLostRecorded => {
-                        PlatformEventKind::DomainLost
-                    }
-                    myelin_domain::ReconciliationOutcome::DegradedMarked(_) => {
-                        PlatformEventKind::DomainDegraded
-                    }
-                    _ => PlatformEventKind::BackendCapabilityChanged,
-                };
-                let evt = self.audit.append(
-                    kind,
-                    req.correlation_id,
-                    StateClass::Domain,
-                    serde_json::json!({
-                        "domain_id": record.id,
-                        "outcome": format!("{outcome:?}"),
-                    }),
-                )?;
-                self.store.commit_domain_and_event(&record, &evt)?;
+                let (record, outcome) = self.reconcile_domain(*domain_id, req.correlation_id)?;
                 Ok(ApiResponse::Reconciled {
                     domain: record,
                     outcome,

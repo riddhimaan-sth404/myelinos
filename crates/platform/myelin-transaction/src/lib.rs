@@ -23,6 +23,39 @@ pub enum TransactionState {
     Recovered,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compensation_requires_confirmed_inverse_operations() {
+        let mut manager = TransactionManager::new();
+        let tx = manager.begin(
+            "example",
+            vec![
+                ("allocate", OperationGuarantee::Compensatable),
+                ("configure", OperationGuarantee::Compensatable),
+            ],
+        );
+        manager.mark_step_completed(tx.id, 0).unwrap();
+        manager.mark_step_completed(tx.id, 1).unwrap();
+        let pending = manager.fail_and_compensate(tx.id, "failed").unwrap();
+        assert_eq!(pending.state, TransactionState::RecoveryRequired);
+        assert!(pending.steps.iter().all(|step| !step.compensated));
+        assert!(manager.commit(tx.id).is_err());
+        let mut order = Vec::new();
+        let recovered = manager
+            .compensate(tx.id, "retry", |index, _| {
+                order.push(index);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(order, vec![1, 0]);
+        assert_eq!(recovered.state, TransactionState::Aborted);
+        assert!(manager.mark_step_completed(tx.id, 0).is_err());
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OperationGuarantee {
     Atomic,
@@ -91,9 +124,19 @@ impl TransactionManager {
     }
 
     pub fn mark_step_completed(&mut self, id: TransactionId, idx: usize) -> MyelinResult<()> {
-        let tx = self.txs.get_mut(&id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "transaction not found")
-        })?;
+        let tx = self
+            .txs
+            .get_mut(&id)
+            .ok_or_else(|| MyelinError::new(ErrorClass::ObjectNotFound, "transaction not found"))?;
+        if !matches!(
+            tx.state,
+            TransactionState::Prepared | TransactionState::Applying
+        ) {
+            return Err(MyelinError::new(
+                ErrorClass::ObjectConflict,
+                "transaction is not applying",
+            ));
+        }
         let step = tx.steps.get_mut(idx).ok_or_else(|| {
             MyelinError::new(ErrorClass::InvalidInput, "step index out of bounds")
         })?;
@@ -104,9 +147,22 @@ impl TransactionManager {
     }
 
     pub fn commit(&mut self, id: TransactionId) -> MyelinResult<&TransactionRecord> {
-        let tx = self.txs.get_mut(&id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "transaction not found")
-        })?;
+        let tx = self
+            .txs
+            .get_mut(&id)
+            .ok_or_else(|| MyelinError::new(ErrorClass::ObjectNotFound, "transaction not found"))?;
+        if tx.state == TransactionState::Committed {
+            return Ok(tx);
+        }
+        if !matches!(
+            tx.state,
+            TransactionState::Prepared | TransactionState::Applying
+        ) {
+            return Err(MyelinError::new(
+                ErrorClass::ObjectConflict,
+                "transaction cannot commit",
+            ));
+        }
         if tx.steps.iter().any(|s| !s.completed) {
             return Err(MyelinError::new(
                 ErrorClass::OperationPartiallyCompleted,
@@ -118,35 +174,64 @@ impl TransactionManager {
         Ok(tx)
     }
 
-    /// Record failure and run deterministic compensation across completed steps (§14.3, INV-21).
+    /// Record failure when the participating services have supplied no compensation handler.
     pub fn fail_and_compensate(
         &mut self,
         id: TransactionId,
         reason: impl Into<String>,
     ) -> MyelinResult<&TransactionRecord> {
-        let tx = self.txs.get_mut(&id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "transaction not found")
-        })?;
+        self.compensate(id, reason, |_, _| {
+            Err(MyelinError::new(
+                ErrorClass::RecoveryRequired,
+                "no compensation handler",
+            ))
+        })
+    }
+
+    /// Run compensation in reverse order and record only confirmed results.
+    pub fn compensate(
+        &mut self,
+        id: TransactionId,
+        reason: impl Into<String>,
+        mut undo: impl FnMut(usize, &TransactionStep) -> MyelinResult<()>,
+    ) -> MyelinResult<&TransactionRecord> {
+        let tx = self
+            .txs
+            .get_mut(&id)
+            .ok_or_else(|| MyelinError::new(ErrorClass::ObjectNotFound, "transaction not found"))?;
+        if tx.state == TransactionState::Aborted {
+            return Ok(tx);
+        }
+        if !matches!(
+            tx.state,
+            TransactionState::Prepared
+                | TransactionState::Applying
+                | TransactionState::RecoveryRequired
+        ) {
+            return Err(MyelinError::new(
+                ErrorClass::ObjectConflict,
+                "transaction cannot compensate",
+            ));
+        }
         tx.state = TransactionState::Compensating;
         tx.failure_reason = Some(reason.into());
 
-        let mut all_compensated = true;
-        for step in tx.steps.iter_mut().rev() {
-            if step.completed {
-                match step.guarantee {
-                    OperationGuarantee::Atomic
-                    | OperationGuarantee::Idempotent
-                    | OperationGuarantee::Compensatable => {
-                        step.compensated = true;
-                    }
-                    OperationGuarantee::BestEffort => {
-                        all_compensated = false;
-                    }
-                }
+        for (index, step) in tx.steps.iter_mut().enumerate().rev() {
+            if !step.completed || step.compensated {
+                continue;
             }
+            if step.guarantee != OperationGuarantee::Compensatable || undo(index, step).is_err() {
+                // Preserve dependency order. A later recovery can retry this step.
+                break;
+            }
+            step.compensated = true;
         }
 
-        tx.state = if all_compensated {
+        tx.state = if tx
+            .steps
+            .iter()
+            .all(|step| !step.completed || step.compensated)
+        {
             TransactionState::Aborted
         } else {
             TransactionState::RecoveryRequired
@@ -156,8 +241,25 @@ impl TransactionManager {
     }
 
     pub fn get(&self, id: TransactionId) -> MyelinResult<&TransactionRecord> {
-        self.txs.get(&id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "transaction not found")
-        })
+        self.txs
+            .get(&id)
+            .ok_or_else(|| MyelinError::new(ErrorClass::ObjectNotFound, "transaction not found"))
+    }
+
+    pub fn save_to_file(&self, path: &std::path::Path) -> MyelinResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        }
+        let data = serde_json::to_vec_pretty(&self.txs).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        std::fs::write(path, data).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))
+    }
+
+    pub fn load_from_file(path: &std::path::Path) -> MyelinResult<Self> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let data = std::fs::read(path).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        let txs = serde_json::from_slice(&data).map_err(|e| MyelinError::new(ErrorClass::ResourceUnavailable, e.to_string()))?;
+        Ok(Self { txs })
     }
 }

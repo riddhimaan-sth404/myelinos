@@ -9,4 +9,5 @@ rust-version.workspace = true
 myelin-types.workspace = true
 myelin-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 chrono.workspace = true

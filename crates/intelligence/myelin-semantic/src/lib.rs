@@ -21,15 +21,14 @@ pub struct SemanticIndex {
 
 impl SemanticIndex {
     /// Rebuild the index deterministically from authoritative source files (INV-15).
+    /// Extracts Rust, Python, and JS/TS symbols across files.
     pub fn rebuild_from_sources(files: &BTreeMap<String, String>) -> Self {
         let mut symbols: BTreeMap<String, Vec<SymbolEntry>> = BTreeMap::new();
         for (path, content) in files {
             for (idx, line) in content.lines().enumerate() {
                 let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("pub fn ").or_else(|| trimmed.strip_prefix("fn "))
-                    && let Some(name) = rest.split('(').next()
-                {
-                    let name = name.trim().to_string();
+                let extracted = extract_symbol_name(trimmed);
+                if let Some(name) = extracted {
                     symbols.entry(name.clone()).or_default().push(SymbolEntry {
                         symbol: name,
                         file_path: path.clone(),
@@ -43,4 +42,49 @@ impl SemanticIndex {
             symbols,
         }
     }
+
+    /// Search indexed symbols by case-insensitive substring match (§18.2, §49).
+    pub fn query(&self, needle: &str) -> Vec<&SymbolEntry> {
+        let q = needle.to_ascii_lowercase();
+        let mut out = Vec::new();
+        for (sym, entries) in &self.symbols {
+            if sym.to_ascii_lowercase().contains(&q) {
+                out.extend(entries.iter());
+            }
+        }
+        out
+    }
+}
+
+fn extract_symbol_name(trimmed: &str) -> Option<String> {
+    let prefixes = [
+        "pub async fn ",
+        "pub fn ",
+        "async fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "pub trait ",
+        "trait ",
+        "def ",
+        "async def ",
+        "class ",
+        "export function ",
+        "function ",
+        "export class ",
+    ];
+    for p in prefixes {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    None
 }

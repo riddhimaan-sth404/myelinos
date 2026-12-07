@@ -13,6 +13,9 @@ use myelin_types::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// Merge policy for a ChangeSet (§12.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MergePolicy {
@@ -156,7 +159,10 @@ impl Workspace {
             && parent.exists()
         {
             let canon_parent = fs::canonicalize(parent).map_err(|e| {
-                MyelinError::new(ErrorClass::InvalidInput, format!("parent resolve error: {e}"))
+                MyelinError::new(
+                    ErrorClass::InvalidInput,
+                    format!("parent resolve error: {e}"),
+                )
             })?;
             if !canon_parent.starts_with(&self.root_path) {
                 return Err(MyelinError::new(
@@ -182,12 +188,19 @@ impl Workspace {
                 "caller lacks workspace read access",
             ));
         }
-        let target = self.resolve_safe_path(rel)?;
-        fs::read(&target).map_err(|e| {
-            MyelinError::new(
-                ErrorClass::ObjectNotFound,
-                format!("failed to read {rel}: {e}"),
-            )
+        #[cfg(target_os = "linux")]
+        let result = linux::read(self, rel);
+        #[cfg(not(target_os = "linux"))]
+        let result = fs::read(self.resolve_safe_path(rel)?);
+        result.map_err(|e| {
+            let class = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => ErrorClass::Unauthorized,
+                std::io::ErrorKind::NotFound => ErrorClass::ObjectNotFound,
+                std::io::ErrorKind::InvalidInput => ErrorClass::InvalidInput,
+                std::io::ErrorKind::InvalidData => ErrorClass::QuotaExceeded,
+                _ => ErrorClass::BackendUnavailable,
+            };
+            MyelinError::new(class, format!("failed to read {rel}: {e}"))
         })
     }
 
@@ -206,30 +219,39 @@ impl Workspace {
                 "caller lacks workspace write access",
             ));
         }
-        let target = self.resolve_safe_path(rel)?;
+        #[cfg(target_os = "linux")]
+        let before_digest = linux::write(self, rel, contents)?;
+        #[cfg(not(target_os = "linux"))]
+        let before_digest = {
+            let target = self.resolve_safe_path(rel)?;
+            let existing_len = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+            let used = self.used_bytes()?;
+            let projected = used
+                .saturating_sub(existing_len)
+                .saturating_add(contents.len() as u64);
+            if projected > self.quota_bytes {
+                return Err(MyelinError::new(
+                    ErrorClass::QuotaExceeded,
+                    format!(
+                        "workspace quota exceeded: projected {projected} bytes > limit {} bytes",
+                        self.quota_bytes
+                    ),
+                ));
+            }
 
-        let existing_len = fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
-        let used = self.used_bytes()?;
-        let projected = used.saturating_sub(existing_len).saturating_add(contents.len() as u64);
-        if projected > self.quota_bytes {
-            return Err(MyelinError::new(
-                ErrorClass::QuotaExceeded,
-                format!(
-                    "workspace quota exceeded: projected {projected} bytes > limit {} bytes",
-                    self.quota_bytes
-                ),
-            ));
-        }
-
-        let before_digest = fs::read(&target).ok().map(|b| ContentDigest::from_bytes(&b));
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                MyelinError::new(ErrorClass::BackendUnavailable, format!("mkdir failed: {e}"))
+            let before_digest = fs::read(&target)
+                .ok()
+                .map(|b| ContentDigest::from_bytes(&b));
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    MyelinError::new(ErrorClass::BackendUnavailable, format!("mkdir failed: {e}"))
+                })?;
+            }
+            fs::write(&target, contents).map_err(|e| {
+                MyelinError::new(ErrorClass::BackendUnavailable, format!("write failed: {e}"))
             })?;
-        }
-        fs::write(&target, contents).map_err(|e| {
-            MyelinError::new(ErrorClass::BackendUnavailable, format!("write failed: {e}"))
-        })?;
+            before_digest
+        };
         let after_digest = Some(ContentDigest::from_bytes(contents));
 
         Ok(ChangeSet {
@@ -262,9 +284,10 @@ impl ChangeSetRegistry {
     }
 
     pub fn try_merge(&mut self, id: Uuid) -> MyelinResult<&ChangeSet> {
-        let cs = self.sets.get_mut(&id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "changeset not found")
-        })?;
+        let cs = self
+            .sets
+            .get_mut(&id)
+            .ok_or_else(|| MyelinError::new(ErrorClass::ObjectNotFound, "changeset not found"))?;
 
         match cs.merge_policy {
             MergePolicy::AutoScratch => {}
@@ -288,17 +311,19 @@ impl ChangeSetRegistry {
     }
 
     pub fn mark_tests_passed(&mut self, id: Uuid) -> MyelinResult<()> {
-        let cs = self.sets.get_mut(&id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "changeset not found")
-        })?;
+        let cs = self
+            .sets
+            .get_mut(&id)
+            .ok_or_else(|| MyelinError::new(ErrorClass::ObjectNotFound, "changeset not found"))?;
         cs.tests_passed = true;
         Ok(())
     }
 
     pub fn approve(&mut self, id: Uuid) -> MyelinResult<()> {
-        let cs = self.sets.get_mut(&id).ok_or_else(|| {
-            MyelinError::new(ErrorClass::ObjectNotFound, "changeset not found")
-        })?;
+        let cs = self
+            .sets
+            .get_mut(&id)
+            .ok_or_else(|| MyelinError::new(ErrorClass::ObjectNotFound, "changeset not found"))?;
         cs.human_approved = true;
         cs.status = ChangeSetStatus::Approved;
         Ok(())
@@ -308,14 +333,23 @@ impl ChangeSetRegistry {
 fn dir_size(path: &Path) -> MyelinResult<u64> {
     let mut total = 0u64;
     let entries = fs::read_dir(path).map_err(|e| {
-        MyelinError::new(ErrorClass::BackendUnavailable, format!("read_dir failed: {e}"))
+        MyelinError::new(
+            ErrorClass::BackendUnavailable,
+            format!("read_dir failed: {e}"),
+        )
     })?;
     for entry in entries {
         let entry = entry.map_err(|e| {
-            MyelinError::new(ErrorClass::BackendUnavailable, format!("dir entry error: {e}"))
+            MyelinError::new(
+                ErrorClass::BackendUnavailable,
+                format!("dir entry error: {e}"),
+            )
         })?;
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
-            MyelinError::new(ErrorClass::BackendUnavailable, format!("metadata error: {e}"))
+            MyelinError::new(
+                ErrorClass::BackendUnavailable,
+                format!("metadata error: {e}"),
+            )
         })?;
         if meta.is_file() {
             total = total.saturating_add(meta.len());
