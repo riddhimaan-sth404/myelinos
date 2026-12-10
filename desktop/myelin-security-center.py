@@ -249,6 +249,9 @@ class SecurityCenterWindow(Gtk.ApplicationWindow):
 
             for btn_lbl, action in (
                 ("Canary", "canary"),
+                ("Quarantine", "quarantine"),
+                ("Snapshot", "snapshot"),
+                ("Restore", "restore"),
                 ("Freeze", "freeze"),
                 ("Resume", "resume"),
                 ("Terminate", "terminate"),

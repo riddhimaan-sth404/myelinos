@@ -1,11 +1,13 @@
 [Unit]
 Description=MyelinOS local platform diagnostics
-After=local-fs.target
+After=local-fs.target myelin-t1-policy.service myelin-t2-helper.service
+Wants=myelin-t1-policy.service myelin-t2-helper.service
 
 [Service]
 Type=exec
 ExecStart=/usr/bin/myelind
 DynamicUser=yes
+LoadCredential=t1-signing-key:/var/lib/myelin-t1/signing.key
 RuntimeDirectory=myelin
 RuntimeDirectoryMode=0755
 StateDirectory=myelin-platform

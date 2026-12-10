@@ -3,12 +3,11 @@ Description=MyelinOS T1 Policy & Capability Signing Service
 Before=myelind.service
 
 [Service]
-Type=simple
-ExecStart=/usr/bin/myelin status --json
-User=myelin-t1
-Group=myelin-t1
-NoNewPrivileges=yes
-ProtectSystem=strict
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/myelin t1-init
+User=root
+Group=root
 
 [Install]
 WantedBy=multi-user.target

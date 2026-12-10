@@ -26,6 +26,8 @@ enum Commands {
     Probe,
     /// Show platform API version and status
     Status,
+    /// Initialize T1 Ed25519 signing key and publish verifying key for T2 helper
+    T1Init,
     /// Query the running diagnostic daemon over its local Unix socket.
     #[cfg(target_os = "linux")]
     DaemonStatus,
@@ -45,6 +47,18 @@ enum Commands {
     Domain {
         #[command(subcommand)]
         action: DomainCommands,
+    },
+    /// Run a command inside an isolated domain (auto-provisions an ephemeral domain if --domain is omitted)
+    Run {
+        /// Existing domain ID to reuse
+        #[arg(long)]
+        domain: Option<String>,
+        /// Label for the dynamically created ephemeral domain
+        #[arg(long, default_value = "dynamic-run")]
+        label: String,
+        /// Command and arguments to execute inside the domain
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
     /// Axon — unified Arch + AUR package manager backed by the immutable store
     Pkg {
@@ -95,6 +109,24 @@ enum DomainCommands {
     Resume { domain_id: String },
     /// Terminate and destroy a domain
     Terminate { domain_id: String },
+    /// Inspect runtime state of a domain
+    Inspect { domain_id: String },
+    /// Collect live cgroup/resource metrics for a domain
+    Metrics { domain_id: String },
+    /// Quarantine (freeze and isolate) a domain
+    Quarantine { domain_id: String },
+    /// Snapshot a domain's state
+    Snapshot {
+        domain_id: String,
+        #[arg(long, default_value = "manual")]
+        label: String,
+    },
+    /// Restore a domain from a snapshot
+    Restore {
+        domain_id: String,
+        #[arg(long, default_value = "clean")]
+        label: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -211,6 +243,57 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::T1Init => {
+            use std::os::unix::fs::PermissionsExt;
+            let to_hex = |bytes: &[u8]| -> String {
+                bytes.iter().map(|b| format!("{b:02x}")).collect()
+            };
+            let from_hex_32 = |s: &str| -> Option<[u8; 32]> {
+                let s = s.trim();
+                if s.len() != 64 {
+                    return None;
+                }
+                let mut out = [0u8; 32];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+                }
+                Some(out)
+            };
+            let t1_dir = std::path::Path::new("/var/lib/myelin-t1");
+            let etc_dir = std::path::Path::new("/etc/myelin");
+            let _ = std::fs::create_dir_all(t1_dir);
+            let _ = std::fs::create_dir_all(etc_dir);
+            let key_path = t1_dir.join("signing.key");
+            let pub_path = etc_dir.join("t1-verifying.key");
+            let service = if key_path.exists()
+                && let Ok(hex_bytes) = std::fs::read_to_string(&key_path)
+                && let Some(arr) = from_hex_32(&hex_bytes)
+            {
+                myelin_policy::PolicyService::from_signing_key_bytes(&arr)
+            } else {
+                let svc = myelin_policy::PolicyService::new_software();
+                let _ = std::fs::write(&key_path, to_hex(&svc.signing_key_bytes()));
+                let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+                svc
+            };
+            let pub_hex = to_hex(&service.verifying_key().to_bytes());
+            if let Err(e) = std::fs::write(&pub_path, &pub_hex) {
+                eprintln!("Failed to write {}: {e}", pub_path.display());
+                std::process::exit(1);
+            }
+            let _ = std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o644));
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "t1_verifying_key": pub_hex,
+                        "path": pub_path,
+                    })
+                );
+            } else {
+                println!("T1 verifying key published to {}", pub_path.display());
+            }
+        }
         Commands::Status => {
             let info = serde_json::json!({
                 "api_version": ApiVersion::CURRENT.to_string(),
@@ -245,6 +328,16 @@ fn main() {
         Commands::Domain { action } => {
             if let Err(err) = handle_domain(action, cli.json) {
                 eprintln!("Domain operation failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Run {
+            domain,
+            label,
+            command,
+        } => {
+            if let Err(err) = handle_dynamic_run(domain, label, command, cli.json) {
+                eprintln!("Dynamic domain execution failed: {err}");
                 std::process::exit(1);
             }
         }
@@ -457,6 +550,67 @@ fn handle_domain(action: DomainCommands, json: bool) -> Result<(), Box<dyn std::
                     return Ok(());
                 }
             }
+            DomainCommands::Inspect { domain_id } => {
+                let id = DomainId::parse(domain_id)?;
+                if let Some(res) = call_platform_daemon(PlatformOperation::InspectDomain { domain_id: id })
+                    && let ApiResponse::DomainObserved(obs) = res?
+                {
+                    println!("{}", serde_json::to_string_pretty(&obs)?);
+                    return Ok(());
+                }
+            }
+            DomainCommands::Metrics { domain_id } => {
+                let id = DomainId::parse(domain_id)?;
+                if let Some(res) = call_platform_daemon(PlatformOperation::CollectMetrics { domain_id: id })
+                    && let ApiResponse::Metrics(m) = res?
+                {
+                    println!("{}", serde_json::to_string_pretty(&m)?);
+                    return Ok(());
+                }
+            }
+            DomainCommands::Quarantine { domain_id } => {
+                let id = DomainId::parse(domain_id)?;
+                if let Some(res) = call_platform_daemon(PlatformOperation::QuarantineDomain { domain_id: id })
+                    && let ApiResponse::Domain(updated) = res?
+                {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&updated)?);
+                    } else {
+                        println!("Quarantined domain {} ({:?})", updated.id, updated.actual_state);
+                    }
+                    return Ok(());
+                }
+            }
+            DomainCommands::Snapshot { domain_id, label } => {
+                let id = DomainId::parse(domain_id)?;
+                if let Some(res) = call_platform_daemon(PlatformOperation::SnapshotDomain {
+                    domain_id: id,
+                    label: label.clone(),
+                }) && let ApiResponse::Domain(updated) = res?
+                {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&updated)?);
+                    } else {
+                        println!("Snapshotted domain {} ({})", updated.id, label);
+                    }
+                    return Ok(());
+                }
+            }
+            DomainCommands::Restore { domain_id, label } => {
+                let id = DomainId::parse(domain_id)?;
+                if let Some(res) = call_platform_daemon(PlatformOperation::RestoreDomain {
+                    domain_id: id,
+                    label: label.clone(),
+                }) && let ApiResponse::Domain(updated) = res?
+                {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&updated)?);
+                    } else {
+                        println!("Restored domain {} from '{}' ({:?})", updated.id, label, updated.actual_state);
+                    }
+                    return Ok(());
+                }
+            }
         }
     }
 
@@ -573,6 +727,124 @@ fn handle_domain(action: DomainCommands, json: bool) -> Result<(), Box<dyn std::
                 println!("Terminated domain {} ({:?})", rec.id, rec.actual_state);
             }
         }
+        DomainCommands::Inspect { domain_id } => {
+            let id = DomainId::parse(&domain_id)?;
+            let existing = mgr.get(id)?.clone();
+            let _ = backend.create_domain(id, &existing.spec, existing.generation);
+            let obs = backend.inspect_domain(id)?;
+            println!("{}", serde_json::to_string_pretty(&obs)?);
+        }
+        DomainCommands::Metrics { domain_id } => {
+            let id = DomainId::parse(&domain_id)?;
+            let existing = mgr.get(id)?.clone();
+            let _ = backend.create_domain(id, &existing.spec, existing.generation);
+            let m = backend.collect_metrics(id)?;
+            println!("{}", serde_json::to_string_pretty(&m)?);
+        }
+        DomainCommands::Quarantine { domain_id } => {
+            let id = DomainId::parse(&domain_id)?;
+            let existing = mgr.get(id)?.clone();
+            let _ = backend.create_domain(id, &existing.spec, existing.generation);
+            let rec = mgr.quarantine_domain(&backend, id)?;
+            persist(&rec, PlatformEventKind::DomainSuspended, "domain quarantined")?;
+            println!("Quarantined domain {} ({:?})", rec.id, rec.actual_state);
+        }
+        DomainCommands::Snapshot { domain_id, label } => {
+            let id = DomainId::parse(&domain_id)?;
+            let rec = mgr.get(id)?.clone();
+            persist(&rec, PlatformEventKind::DomainReady, &format!("snapshot:{label}"))?;
+            println!("Recorded snapshot '{}' for domain {}", label, rec.id);
+        }
+        DomainCommands::Restore { domain_id, label } => {
+            let id = DomainId::parse(&domain_id)?;
+            let existing = mgr.get(id)?.clone();
+            let _ = backend.create_domain(id, &existing.spec, existing.generation);
+            let _ = mgr.quarantine_domain(&backend, id);
+            let rec = mgr.complete_restore(&backend, id)?;
+            persist(&rec, PlatformEventKind::DomainReady, &format!("restored:{label}"))?;
+            println!("Restored domain {} from '{}' ({:?})", rec.id, label, rec.actual_state);
+        }
+    }
+    Ok(())
+}
+
+fn handle_dynamic_run(
+    domain: Option<String>,
+    label: String,
+    command: Vec<String>,
+    json: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use myelin_api::{ApiResponse, PlatformOperation};
+    use myelin_backend::{DomainSpec, ExecutionSpec, NetworkMode};
+    use myelin_resource::ResourceBudget;
+    use myelin_types::{DomainId, ExecutionId, ObjectGeneration, PrincipalId, SecurityTier};
+
+    let cmd = command.first().ok_or("missing command")?.clone();
+    let args = command[1..].to_vec();
+    let mut created_ephemeral = false;
+    let (domain_id, expected_generation) = if let Some(ref d) = domain {
+        let id = DomainId::parse(d)?;
+        let obj_gen = if let Some(Ok(ApiResponse::DomainObserved(obs))) =
+            call_platform_daemon(PlatformOperation::InspectDomain { domain_id: id })
+        {
+            obs.generation
+        } else {
+            ObjectGeneration::INITIAL
+        };
+        (id, obj_gen)
+    } else {
+        let spec = DomainSpec {
+            owner: PrincipalId::parse("00000000-0000-0000-0000-000000000000")?,
+            label,
+            requested_tier: SecurityTier::Standard,
+            allow_degraded: true,
+            budget: ResourceBudget::default(),
+            network_mode: NetworkMode::DefaultDeny,
+            writable_workspaces: Vec::new(),
+        };
+        if let Some(res) = call_platform_daemon(PlatformOperation::CreateDomain { spec })
+            && let ApiResponse::Domain(rec) = res?
+        {
+            created_ephemeral = true;
+            (rec.id, rec.generation)
+        } else {
+            return Err("myelind daemon is not running; cannot create dynamic domain".into());
+        }
+    };
+
+    let exec_spec = ExecutionSpec {
+        execution_id: ExecutionId::new(),
+        command: cmd,
+        args,
+    };
+    let start_res = call_platform_daemon(PlatformOperation::StartExecution {
+        domain_id,
+        expected_generation,
+        exec_spec,
+    });
+    let output = match start_res {
+        Some(Ok(ApiResponse::Domain(rec))) => rec,
+        Some(Err(err)) => {
+            if created_ephemeral {
+                let _ = call_platform_daemon(PlatformOperation::DestroyDomain {
+                    domain_id,
+                    expected_generation: None,
+                });
+            }
+            return Err(err.into());
+        }
+        _ => return Err("myelind failed to start execution".into()),
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        println!(
+            "Executed in {} domain {} (gen {})",
+            if created_ephemeral { "ephemeral" } else { "existing" },
+            output.id,
+            output.generation.0
+        );
     }
     Ok(())
 }

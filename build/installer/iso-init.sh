@@ -11,8 +11,9 @@ fi
 mount -t tmpfs tmpfs /run
 mkdir -p /run/media /run/target
 # The compositor allocates shared memory for keyboard keymaps.
-mkdir -p /dev/shm
+mkdir -p /dev/shm /dev/pts
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || :
+mount -t devpts -o gid=5,mode=620 devpts /dev/pts 2>/dev/null || :
 # Tools expect a machine id even without a session bus.
 [ -s /etc/machine-id ] || printf '%s\n' "$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || date +%s)" >/etc/machine-id 2>/dev/null || :
 

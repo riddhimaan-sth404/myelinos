@@ -126,11 +126,27 @@ populate_live_session_stack() {
         live_tree /usr/share/mime /usr/share/mime
     fi
 
-    # Fonts, icons and keyboard data.
+    # Fonts, icons, locales, terminfo and keyboard data.
     live_tree /etc/fonts /etc/fonts
     live_tree /usr/share/fonts /usr/share/fonts
     live_tree /usr/share/icons/Adwaita /usr/share/icons/Adwaita
     live_tree /usr/share/X11/xkb /usr/share/X11/xkb
+    if [[ -d /usr/lib/locale/C.utf8 ]]; then
+        live_tree /usr/lib/locale/C.utf8 /usr/lib/locale/C.utf8
+    fi
+    if [[ -d /usr/share/terminfo/f ]]; then
+        mkdir -p "$live_initrd/usr/share/terminfo/f" "$live_initrd/usr/share/terminfo/x"
+        cp -a /usr/share/terminfo/f/foot* "$live_initrd/usr/share/terminfo/f/" 2>/dev/null || true
+        cp -a /usr/share/terminfo/x/xterm* "$live_initrd/usr/share/terminfo/x/" 2>/dev/null || true
+    fi
+    mkdir -p "$live_initrd/etc/xdg/foot"
+    cat >"$live_initrd/etc/xdg/foot/foot.ini" <<'FOOTINI'
+[main]
+font=DejaVu Sans Mono:size=10
+
+[tweak]
+font-monospace-warn=no
+FOOTINI
     local pixbuf
     for pixbuf in /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 /usr/lib/gdk-pixbuf-2.0; do
         if [[ -d $pixbuf ]]; then

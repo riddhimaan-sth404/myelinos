@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use alpm_ffi::{AlpmClient, ArchPackageMeta, DEFAULT_ARCH_MIRROR};
-use mirror::{download_jobs, fastest_mirror};
+use mirror::{download_jobs, ranked_mirrors};
 use aur::{
     AurPackageMeta, download_file_with_progress, fetch_aur_snapshot, info_aur, search_aur,
 };
@@ -111,19 +111,36 @@ impl PackageManager {
         Ok(client)
     }
 
-    /// Mirror used for bulk transfers: explicit override, cached ranking, or
-    /// the built-in default. Ranking is cached, so repeat calls are cheap.
-    fn best_mirror(&self) -> String {
-        fastest_mirror()
+    /// Ordered list of mirrors: ranked/override first, followed by fallbacks.
+    fn mirror_list(&self) -> Vec<String> {
+        let mut mirrors = ranked_mirrors();
+        let primary = self.mirror.trim_end_matches('/').to_string();
+        if !primary.is_empty() && !mirrors.contains(&primary) {
+            mirrors.push(primary);
+        }
+        mirrors
     }
 
     pub fn sync_arch_repos(&self, force: bool) -> MyelinResult<()> {
-        let mirror = self.best_mirror();
-        if std::env::var_os("MYELIN_PROGRESS").is_some() {
-            eprintln!("Syncing repositories from {mirror}");
+        let mirrors = self.mirror_list();
+        let show_progress = std::env::var_os("MYELIN_PROGRESS").is_some();
+        let mut last_err = None;
+        for (idx, mirror) in mirrors.iter().enumerate() {
+            if show_progress {
+                if idx == 0 {
+                    eprintln!("Syncing repositories from {mirror}");
+                } else {
+                    eprintln!("MYELIN_WARN fallback sync from {mirror}");
+                }
+            }
+            match self.open_alpm_with(mirror).and_then(|mut c| c.sync(force)) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = Some(err),
+            }
         }
-        let mut client = self.open_alpm_with(&mirror)?;
-        client.sync(force)
+        Err(last_err.unwrap_or_else(|| {
+            MyelinError::new(ErrorClass::ResourceUnavailable, "no package mirrors available")
+        }))
     }
 
     pub fn search(&self, query: &str) -> MyelinResult<Vec<UnifiedPackage>> {
@@ -162,18 +179,22 @@ impl PackageManager {
     where
         F: FnMut(&str) -> MyelinResult<UnifiedPackage>,
     {
-        let mut visited = HashSet::new();
+        let mut visited_queries = HashSet::new();
+        let mut seen_packages = HashSet::new();
         let mut order = Vec::new();
         let mut queue = VecDeque::new();
         queue.push_back(root_pkg.to_string());
 
         while let Some(name) = queue.pop_front() {
-            if !visited.insert(name.clone()) {
+            if !visited_queries.insert(name.clone()) {
                 continue;
             }
             let pkg = lookup(&name)?;
+            if !seen_packages.insert(pkg.name().to_string()) {
+                continue;
+            }
             for dep in pkg.depends() {
-                if !visited.contains(dep) {
+                if !visited_queries.contains(dep) {
                     queue.push_back(dep.clone());
                 }
             }
@@ -191,8 +212,18 @@ impl PackageManager {
         layer: PackageLayer,
     ) -> MyelinResult<(StoredPackage, Generation)> {
         ImmutableStore::ensure_mutable_layer(layer)?;
-        let mirror = self.best_mirror();
-        let client = self.open_alpm_with(&mirror).ok();
+        let show_progress = std::env::var_os("MYELIN_PROGRESS").is_some();
+        let mirrors = self.mirror_list();
+        let primary_mirror = mirrors
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.mirror.clone());
+        if show_progress {
+            eprintln!("Using fastest mirror: {primary_mirror}");
+        }
+        let client = mirrors
+            .iter()
+            .find_map(|m| self.open_alpm_with(m).ok());
         let existing = self.store.load_or_init_profile(profile_name, layer)?;
         let plan = self.resolve_dependencies(pkg_name, |dep| {
             if let Some(ref c) = client {
@@ -207,9 +238,8 @@ impl PackageManager {
         })?;
 
         let total = plan.len();
-        let show_progress = std::env::var_os("MYELIN_PROGRESS").is_some();
         // Network transfers run concurrently; store writes stay serialised.
-        let mut prefetched = self.prefetch_arch(&plan, &existing, &mirror, total)?;
+        let mut prefetched = self.prefetch_arch(&plan, &existing, &mirrors, total)?;
         let mut last_result = None;
         for (idx, pkg) in plan.into_iter().enumerate() {
             if let Some(already) = existing.packages.get(pkg.name()) {
@@ -233,7 +263,10 @@ impl PackageManager {
                         )
                     })?;
                     let bytes = std::fs::read(&path).map_err(|e| {
-                        MyelinError::new(ErrorClass::ResourceUnavailable, format!("{e}"))
+                        MyelinError::new(
+                            ErrorClass::ResourceUnavailable,
+                            format!("read {}: {e}", path.display()),
+                        )
                     })?;
                     let _ = std::fs::remove_file(&path);
                     self.store.install_to_profile(
@@ -278,12 +311,13 @@ impl PackageManager {
         })
     }
 
-    /// Download every missing Arch package concurrently before installing.
+    /// Download every missing Arch package concurrently before installing,
+    /// falling back across alternative mirrors per package on failure.
     fn prefetch_arch(
         &self,
         plan: &[UnifiedPackage],
         existing: &ProfileState,
-        mirror: &str,
+        mirrors: &[String],
         total: usize,
     ) -> MyelinResult<HashMap<usize, PathBuf>> {
         let jobs: Vec<(usize, ArchPackageMeta)> = plan
@@ -314,7 +348,6 @@ impl PackageManager {
                         let Some((idx, arch)) = queue.lock().unwrap().pop() else {
                             break;
                         };
-                        let url = format!("{mirror}/{}/os/x86_64/{}", arch.repo, arch.filename);
                         let tmp_file = tmp_dir.join(format!("{}.part", arch.filename));
                         if show_progress {
                             eprintln!(
@@ -325,26 +358,46 @@ impl PackageManager {
                                 arch.version
                             );
                         }
-                        let mut last_pct: Option<u16> = None;
-                        let result = download_file_with_progress(&url, &tmp_file, |pct| {
-                            if show_progress
-                                && last_pct.is_none_or(|p| pct == 100 || pct >= p + 2)
-                            {
-                                last_pct = Some(pct);
+                        let mut last_err = None;
+                        let mut succeeded = false;
+                        for (m_idx, mirror) in mirrors.iter().enumerate() {
+                            let url = format!("{mirror}/{}/os/x86_64/{}", arch.repo, arch.filename);
+                            let _ = std::fs::remove_file(&tmp_file);
+                            if show_progress && m_idx > 0 {
                                 eprintln!(
-                                    "MYELIN_DL {}/{} {} {} {pct}",
-                                    idx + 1,
-                                    total,
-                                    arch.name,
-                                    arch.version
+                                    "MYELIN_WARN retrying {} {} from fallback mirror {mirror}",
+                                    arch.name, arch.version
                                 );
                             }
-                        });
-                        match result {
-                            Ok(()) => {
-                                done.lock().unwrap().insert(idx, tmp_file);
+                            let mut last_pct: Option<u16> = None;
+                            match download_file_with_progress(&url, &tmp_file, |pct| {
+                                if show_progress
+                                    && last_pct.is_none_or(|p| pct == 100 || pct >= p + 2)
+                                {
+                                    last_pct = Some(pct);
+                                    eprintln!(
+                                        "MYELIN_DL {}/{} {} {} {pct}",
+                                        idx + 1,
+                                        total,
+                                        arch.name,
+                                        arch.version
+                                    );
+                                }
+                            }) {
+                                Ok(()) => {
+                                    succeeded = true;
+                                    break;
+                                }
+                                Err(error) => {
+                                    let _ = std::fs::remove_file(&tmp_file);
+                                    last_err = Some(error);
+                                }
                             }
-                            Err(error) => errors.lock().unwrap().push(error),
+                        }
+                        if succeeded {
+                            done.lock().unwrap().insert(idx, tmp_file);
+                        } else if let Some(error) = last_err {
+                            errors.lock().unwrap().push(error);
                         }
                     }
                 });

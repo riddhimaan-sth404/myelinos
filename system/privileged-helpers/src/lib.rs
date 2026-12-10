@@ -4,8 +4,58 @@
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use myelin_core::ContentDigest;
 use myelin_policy::SignedPolicyBundle;
-use myelin_types::{DomainId, ErrorClass, MyelinError, MyelinResult, PrivilegeTier};
+use myelin_types::{ApiVersion, DomainId, ErrorClass, MyelinError, MyelinResult, ObjectGeneration, PrivilegeTier};
 use serde::{Deserialize, Serialize};
+
+/// Canonical wire operations for `myelin-t2-helper` over `/run/myelin-t2/t2-helper.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WireT2Operation {
+    SetupCgroup {
+        cpu_quota_us: u64,
+        memory_max_bytes: u64,
+        pids_max: u32,
+    },
+    SetupNamespaces,
+    ApplyNetworkPolicy {
+        allow_egress: bool,
+        allowed_hosts: Vec<String>,
+    },
+    FreezeDomain {
+        freeze: bool,
+    },
+    SnapshotDomain {
+        label: String,
+    },
+    RestoreDomain {
+        label: String,
+    },
+    TeardownDomain,
+    Probe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireT2PolicyBundle {
+    pub api_version: ApiVersion,
+    pub domain_id: DomainId,
+    pub generation: ObjectGeneration,
+    pub operation: WireT2Operation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireT1SignedBundleRequest {
+    pub bundle: WireT2PolicyBundle,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireT2Response {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
 
 /// Fixed set of narrow typed operations exposed by T2 (§7.2).
 /// Generic shell strings and arbitrary command execution are prohibited.

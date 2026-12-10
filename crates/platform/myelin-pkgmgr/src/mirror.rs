@@ -23,8 +23,12 @@ const PROBE_TIMEOUT_SECS: u64 = 4;
 
 const FALLBACK_MIRRORS: &[&str] = &[
     DEFAULT_ARCH_MIRROR,
+    "https://geo.mirror.pkgbuild.com",
+    "https://fastly.mirror.pkgbuild.com",
     "https://mirrors.kernel.org/archlinux",
     "https://mirror.rackspace.com/archlinux",
+    "https://mirror.fcix.net/archlinux",
+    "https://mirror.leaseweb.net/archlinux",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +195,7 @@ pub fn cache_path() -> PathBuf {
     base.join("myelin").join("mirrors.json")
 }
 
-fn load_cache_from(path: &Path, candidates: &[String]) -> Option<String> {
+fn load_ranked_cache_from(path: &Path, candidates: &[String]) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(path).ok()?;
     let cache: MirrorCache = serde_json::from_str(&text).ok()?;
     if cache.candidates != candidates {
@@ -201,7 +205,13 @@ fn load_cache_from(path: &Path, candidates: &[String]) -> Option<String> {
     if age > CACHE_TTL_SECS {
         return None;
     }
-    cache.ranked.first().map(|probe| probe.url.clone())
+    let urls: Vec<String> = cache.ranked.into_iter().map(|probe| probe.url).collect();
+    if urls.is_empty() { None } else { Some(urls) }
+}
+
+#[cfg(test)]
+fn load_cache_from(path: &Path, candidates: &[String]) -> Option<String> {
+    load_ranked_cache_from(path, candidates).and_then(|urls| urls.into_iter().next())
 }
 
 fn save_cache_to(path: &Path, candidates: &[String], ranked: &[MirrorProbe]) {
@@ -221,28 +231,55 @@ fn save_cache_to(path: &Path, candidates: &[String], ranked: &[MirrorProbe]) {
     }
 }
 
-/// Best mirror for this machine, cached for a day.
-pub fn fastest_mirror() -> String {
-    if let Ok(url) = std::env::var("MYELIN_MIRROR") {
-        let url = url.trim().trim_end_matches('/');
-        if !url.is_empty() {
-            return url.to_string();
+/// Ordered list of mirrors for this machine (fastest/override first,
+/// followed by ranked mirrors, mirrorlist candidates, and built-in fallbacks).
+pub fn ranked_mirrors() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |url: String| {
+        let trimmed = url.trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
         }
+    };
+
+    if let Ok(url) = std::env::var("MYELIN_MIRROR") {
+        push_unique(url);
     }
+
     let candidates = candidate_mirrors();
     let path = cache_path();
-    if let Some(best) = load_cache_from(&path, &candidates) {
-        return best;
+    if let Some(cached) = load_ranked_cache_from(&path, &candidates) {
+        for url in cached {
+            push_unique(url);
+        }
+    } else {
+        let ranked = rank_mirrors(&candidates, Duration::from_secs(PROBE_TIMEOUT_SECS));
+        if !ranked.is_empty() {
+            save_cache_to(&path, &candidates, &ranked);
+        }
+        for probe in ranked {
+            push_unique(probe.url);
+        }
     }
-    let ranked = rank_mirrors(&candidates, Duration::from_secs(PROBE_TIMEOUT_SECS));
-    save_cache_to(&path, &candidates, &ranked);
-    ranked
-        .first()
-        .map(|probe| probe.url.clone())
+
+    for url in candidates {
+        push_unique(url);
+    }
+    for url in FALLBACK_MIRRORS {
+        push_unique((*url).to_string());
+    }
+    out
+}
+
+/// Best mirror for this machine, cached for a day.
+pub fn fastest_mirror() -> String {
+    ranked_mirrors()
+        .into_iter()
+        .next()
         .unwrap_or_else(|| DEFAULT_ARCH_MIRROR.to_string())
 }
 
-/// How many package downloads may run at once.
+/// How many package downloads may run at once (defaults to max parallel limit 16).
 pub fn download_jobs() -> usize {
     if let Ok(value) = std::env::var("MYELIN_DOWNLOAD_JOBS")
         && let Ok(jobs) = value.parse::<usize>()
@@ -250,9 +287,7 @@ pub fn download_jobs() -> usize {
     {
         return jobs;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 6))
-        .unwrap_or(4)
+    16
 }
 
 #[cfg(test)]

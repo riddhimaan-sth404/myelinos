@@ -135,17 +135,43 @@ impl Default for LinuxDomainBackend {
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn apply_landlock_best_effort() {
+unsafe fn apply_landlock_best_effort(writable_paths: &[PathBuf]) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
     }
+    #[repr(C)]
+    struct LandlockPathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: i32,
+    }
     const LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const LANDLOCK_ADD_RULE: libc::c_long = 445;
     const LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
     const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+    const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
+    const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
+    const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+    const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
     const LANDLOCK_ACCESS_FS_MAKE_REG: u64 = 1 << 7;
+    const LANDLOCK_ACCESS_FS_MAKE_DIR: u64 = 1 << 8;
+
+    let ro_access = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    let rw_access = ro_access
+        | LANDLOCK_ACCESS_FS_WRITE_FILE
+        | LANDLOCK_ACCESS_FS_REMOVE_DIR
+        | LANDLOCK_ACCESS_FS_REMOVE_FILE
+        | LANDLOCK_ACCESS_FS_MAKE_REG
+        | LANDLOCK_ACCESS_FS_MAKE_DIR;
+
     let attr = LandlockRulesetAttr {
-        handled_access_fs: LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG,
+        handled_access_fs: rw_access,
     };
     unsafe {
         let fd = libc::syscall(
@@ -154,10 +180,43 @@ unsafe fn apply_landlock_best_effort() {
             std::mem::size_of::<LandlockRulesetAttr>(),
             0usize,
         );
-        if fd >= 0 {
-            let _ = libc::syscall(LANDLOCK_RESTRICT_SELF, fd, 0usize);
-            libc::close(fd as libc::c_int);
+        if fd < 0 {
+            return;
         }
+        let add_path = |path: &Path, access: u64| {
+            if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+                let pfd = libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+                if pfd >= 0 {
+                    let rule = LandlockPathBeneathAttr {
+                        allowed_access: access,
+                        parent_fd: pfd,
+                    };
+                    let _ = libc::syscall(
+                        LANDLOCK_ADD_RULE,
+                        fd,
+                        LANDLOCK_RULE_PATH_BENEATH as usize,
+                        &rule as *const LandlockPathBeneathAttr,
+                        0usize,
+                    );
+                    libc::close(pfd);
+                }
+            }
+        };
+        for ro_dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/proc"] {
+            add_path(Path::new(ro_dir), ro_access);
+        }
+        for dev_rw in ["/dev/null", "/dev/zero", "/dev/urandom"] {
+            add_path(
+                Path::new(dev_rw),
+                LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+            );
+        }
+        add_path(Path::new("/tmp"), rw_access);
+        for wp in writable_paths {
+            add_path(wp, rw_access);
+        }
+        let _ = libc::syscall(LANDLOCK_RESTRICT_SELF, fd, 0usize);
+        libc::close(fd as libc::c_int);
     }
 }
 
@@ -183,7 +242,7 @@ unsafe fn apply_child_isolation(memory_bytes: u64, cpu_millicores: u32, isolate_
         if isolate_netns {
             let _ = libc::unshare(libc::CLONE_NEWNET);
         }
-        apply_landlock_best_effort();
+        apply_landlock_best_effort(&[]);
         if libc::geteuid() == 0 {
             let _ = libc::setgid(65534);
             let _ = libc::setuid(65534);
@@ -544,24 +603,48 @@ impl DomainBackend for LinuxDomainBackend {
         })?;
         reap_finished(&mut entry.children);
 
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut memory_current_bytes = 0u64;
+        let mut cpu_usage_us = 0u64;
+        let mut pids_current = entry.children.len() as u32;
         #[cfg(target_os = "linux")]
-        for child in entry.children.values() {
-            if let Ok(statm) = std::fs::read_to_string(format!("/proc/{}/statm", child.id()))
-                && let Some(rss_pages) = statm.split_whitespace().nth(1)
-                && let Ok(pages) = rss_pages.parse::<u64>()
+        {
+            let cg_base = format!("/sys/fs/cgroup/myelin.slice/domain-{id}");
+            if let Ok(mem_s) = std::fs::read_to_string(format!("{cg_base}/memory.current"))
+                && let Ok(v) = mem_s.trim().parse::<u64>()
             {
-                memory_current_bytes = memory_current_bytes.saturating_add(pages.saturating_mul(4096));
+                memory_current_bytes = v;
+            } else {
+                for child in entry.children.values() {
+                    if let Ok(statm) = std::fs::read_to_string(format!("/proc/{}/statm", child.id()))
+                        && let Some(rss_pages) = statm.split_whitespace().nth(1)
+                        && let Ok(pages) = rss_pages.parse::<u64>()
+                    {
+                        memory_current_bytes = memory_current_bytes.saturating_add(pages.saturating_mul(4096));
+                    }
+                }
+            }
+            if let Ok(cpu_s) = std::fs::read_to_string(format!("{cg_base}/cpu.stat")) {
+                for line in cpu_s.lines() {
+                    if let Some(rest) = line.strip_prefix("usage_usec ")
+                        && let Ok(us) = rest.trim().parse::<u64>()
+                    {
+                        cpu_usage_us = us;
+                    }
+                }
+            }
+            if let Ok(pids_s) = std::fs::read_to_string(format!("{cg_base}/pids.current"))
+                && let Ok(p) = pids_s.trim().parse::<u32>()
+            {
+                pids_current = p;
             }
         }
 
         Ok(ResourceMetrics {
             domain_id: id,
             sampled_at: Utc::now(),
-            cpu_usage_us: 0,
+            cpu_usage_us,
             memory_current_bytes,
-            pids_current: entry.children.len() as u32,
+            pids_current,
         })
     }
 }

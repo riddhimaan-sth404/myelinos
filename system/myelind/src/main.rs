@@ -41,7 +41,21 @@ fn serve(backend: LinuxDomainBackend) -> Result<(), Box<dyn Error>> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| "/var/lib/myelin-platform".into());
     let store = myelin_store::PlatformStore::open(state.join("platform.db"))?;
-    let daemon = Arc::new(Mutex::new(myelind::MyelinDaemon::new(backend.clone(), store)?));
+    let mut daemon_inner = myelind::MyelinDaemon::new(backend.clone(), store)?;
+    let root_pid = myelin_types::PrincipalId::parse("6d79656c-0000-4000-8000-000000000000")
+        .unwrap_or_else(|_| PrincipalId::new());
+    daemon_inner.register_principal(Principal {
+        id: root_pid,
+        class: PrincipalClass::HumanUser,
+        privilege_tier: PrivilegeTier::T0,
+        label: "unix-uid-0".into(),
+        active: true,
+        created_at: Utc::now(),
+        bound_uid: Some(0),
+        bound_agent: None,
+    });
+    daemon_inner.ensure_default_domains_for(root_pid, CorrelationId::new());
+    let daemon = Arc::new(Mutex::new(daemon_inner));
     projects::start(&state)?;
 
     let platform_path = platform_socket();
@@ -123,6 +137,18 @@ fn serve(backend: LinuxDomainBackend) -> Result<(), Box<dyn Error>> {
                 };
                 let resp = d.handle_request(req);
                 let _ = serde_json::to_writer(stream, &resp);
+            }
+        })?;
+
+    let watchdog_daemon = Arc::clone(&daemon);
+    std::thread::Builder::new()
+        .name("myelin-domain-watchdog".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(15));
+                if let Ok(mut d) = watchdog_daemon.lock() {
+                    let _ = d.watchdog_sweep(CorrelationId::new());
+                }
             }
         })?;
 

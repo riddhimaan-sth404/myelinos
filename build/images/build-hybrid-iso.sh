@@ -111,6 +111,7 @@ if [[ $netinstall == 1 ]]; then
     )
     printf '1\n' >"$iso/setup/netinstall"
     printf '%s\n' wayland xorg-xwayland gtk4 python-gobject mutter gnome-shell gdm gnome-session gnome-terminal \
+        adwaita-icon-theme adwaita-cursors hicolor-icon-theme librsvg glycin \
         >"$iso/setup/desktop-packages.txt"
     alpm_stage=$stage/alpm-bootstrap
     mkdir -p "$alpm_stage/usr/bin" "$alpm_stage/usr/lib" "$alpm_stage/etc/ssl/certs"
@@ -152,17 +153,52 @@ rm -f "$stage/payload.tar"
 
 cat >"$iso/boot/grub/grub.cfg" <<'GRUB'
 set timeout=3
+insmod ls
+insmod cat
+insmod echo
+insmod reboot
+insmod halt
+if [ "$grub_platform" = "efi" ]; then
+    insmod efifwsetup
+fi
 menuentry 'Install MyelinOS' {
     linux /boot/vmlinuz myelin.install=1 quiet loglevel=3
     initrd /boot/installer.gz
 }
+if [ "$grub_platform" = "efi" ]; then
+    menuentry 'UEFI Firmware Settings' {
+        fwsetup
+    }
+fi
+menuentry 'Reboot' {
+    reboot
+}
+menuentry 'Shutdown' {
+    halt
+}
 GRUB
 cat >"$stage/installed-grub.cfg" <<'GRUB'
+set prefix="${cmdpath}"
 configfile "${cmdpath}/grub.cfg"
 GRUB
+grub_mods="all_video efi_gop efi_uga efifwsetup lsefi lsefimmap lsefisystab gfxterm gfxmenu png font ls cat echo help minicmd read clear date time test true sleep reboot halt chain part_msdos part_gpt fat ext2 btrfs xfs ntfs iso9660 loopback lvm cryptodisk luks gcry_rijndael gcry_sha256 search search_fs_uuid search_label configfile normal linux initrd boot probe regexp zstd gzio xzio lzopio acpi"
+avail_efi_mods=""
+for m in $grub_mods; do
+    if [[ -f "$efi_modules/$m.mod" ]]; then
+        avail_efi_mods="$avail_efi_mods $m"
+        install -Dm644 "$efi_modules/$m.mod" "$iso/boot/grub/x86_64-efi/$m.mod"
+    fi
+done
+[[ -f "$efi_modules/moddep.lst" ]] && install -Dm644 "$efi_modules/moddep.lst" "$iso/boot/grub/x86_64-efi/moddep.lst"
+for m in $grub_mods; do
+    if [[ -f "$bios_modules/$m.mod" ]]; then
+        install -Dm644 "$bios_modules/$m.mod" "$iso/boot/grub/i386-pc/$m.mod"
+    fi
+done
+[[ -f "$bios_modules/moddep.lst" ]] && install -Dm644 "$bios_modules/moddep.lst" "$iso/boot/grub/i386-pc/moddep.lst"
 grub-mkstandalone -d "$efi_modules" -O x86_64-efi -o "$iso/boot/installed.efi" \
-    --locales='' --fonts='' --install-modules='normal configfile part_gpt fat ext2 btrfs xfs zstd search search_fs_uuid linux' \
-    --modules='part_gpt fat normal configfile' "boot/grub/grub.cfg=$stage/installed-grub.cfg"
+    --locales='' --fonts='' --install-modules="${avail_efi_mods# }" \
+    --modules='part_gpt fat normal configfile ls cat echo reboot halt efifwsetup' "boot/grub/grub.cfg=$stage/installed-grub.cfg"
 (cd "$iso" && sha256sum boot/installed.efi) >"$stage/bootloader.sha256"
 cat "$stage/bootloader.sha256" >>"$initrd/payload.sha256"
 (cd "$initrd" && find . -print0 | cpio --quiet --null -o -H newc) |

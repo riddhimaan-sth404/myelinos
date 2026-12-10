@@ -20,6 +20,7 @@ pub enum DomainState {
     Active,
     Suspended,
     Degraded,
+    Quarantined,
     Terminating,
     Archived,
     Destroyed,
@@ -32,12 +33,16 @@ impl DomainState {
         match (self, next) {
             (Defined, Provisioning) => true,
             (Provisioning, Ready) | (Provisioning, Degraded) => true,
-            (Ready, Active) | (Ready, Suspended) | (Ready, Degraded) => true,
-            (Active, Suspended) | (Active, Degraded) => true,
-            (Suspended, Active) | (Suspended, Degraded) => true,
-            (Degraded, Ready) | (Degraded, Active) => true,
+            (Ready, Active) | (Ready, Suspended) | (Ready, Degraded) | (Ready, Quarantined) => true,
+            (Active, Suspended) | (Active, Degraded) | (Active, Quarantined) => true,
+            (Suspended, Active) | (Suspended, Degraded) | (Suspended, Quarantined) => true,
+            (Degraded, Ready) | (Degraded, Active) | (Degraded, Quarantined) => true,
+            (Quarantined, Ready) | (Quarantined, Degraded) => true,
             // Any live state -> Terminating -> Archived | Destroyed
-            (Defined | Provisioning | Ready | Active | Suspended | Degraded, Terminating) => true,
+            (
+                Defined | Provisioning | Ready | Active | Suspended | Degraded | Quarantined,
+                Terminating,
+            ) => true,
             (Terminating, Archived) | (Terminating, Destroyed) => true,
             // Idempotent self-transition for Destroyed
             (Destroyed, Destroyed) => true,
@@ -239,6 +244,54 @@ impl DomainManager {
         backend.resume_domain(domain_id)?;
         record.desired_state = DomainState::Active;
         record.actual_state = DomainState::Active;
+        record.generation = record.generation.next();
+        record.updated_at = Utc::now();
+        Ok(record.clone())
+    }
+
+    /// Immediately isolate and freeze a compromised or policy-violating Domain (§5.2, §14.5).
+    pub fn quarantine_domain(
+        &mut self,
+        backend: &dyn DomainBackend,
+        domain_id: DomainId,
+    ) -> MyelinResult<DomainRecord> {
+        let record = self.domains.get_mut(&domain_id).ok_or_else(|| {
+            MyelinError::new(ErrorClass::ObjectNotFound, "domain not found")
+                .with_object(domain_id.to_string())
+        })?;
+        if !record.actual_state.can_transition_to(DomainState::Quarantined) {
+            return Err(MyelinError::new(
+                ErrorClass::InvalidTransition,
+                format!("cannot quarantine from {:?}", record.actual_state),
+            ));
+        }
+        let _ = backend.freeze_domain(domain_id);
+        record.desired_state = DomainState::Quarantined;
+        record.actual_state = DomainState::Quarantined;
+        record.generation = record.generation.next();
+        record.updated_at = Utc::now();
+        Ok(record.clone())
+    }
+
+    /// Complete snapshot restoration for a Quarantined/Suspended Domain without rolling back host.
+    pub fn complete_restore(
+        &mut self,
+        backend: &dyn DomainBackend,
+        domain_id: DomainId,
+    ) -> MyelinResult<DomainRecord> {
+        let record = self.domains.get_mut(&domain_id).ok_or_else(|| {
+            MyelinError::new(ErrorClass::ObjectNotFound, "domain not found")
+                .with_object(domain_id.to_string())
+        })?;
+        let canary = backend.prepare_domain(domain_id)?;
+        record.last_canary = Some(canary.clone());
+        let next_state = if canary.passed {
+            DomainState::Ready
+        } else {
+            DomainState::Degraded
+        };
+        record.desired_state = next_state;
+        record.actual_state = next_state;
         record.generation = record.generation.next();
         record.updated_at = Utc::now();
         Ok(record.clone())

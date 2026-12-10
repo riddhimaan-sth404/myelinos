@@ -10,7 +10,7 @@ ConditionVirtualization=!wsl
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -ec 'mkdir -p /var/lib/myelin/store/blobs /var/lib/myelin/store/packages /var/lib/myelin/store/profiles /var/lib/myelin/store/generations; mount --bind /usr /usr && mount -o remount,bind,ro /usr'
+ExecStart=/bin/sh -ec 'mkdir -p /var/lib/myelin/store/blobs /var/lib/myelin/store/packages /var/lib/myelin/store/profiles /var/lib/myelin/store/generations /var/lib/myelin/domains; if ! findmnt -n -o OPTIONS / | grep -qw ro; then mount --bind /usr /usr && mount -o remount,bind,ro /usr; fi'
 
 [Install]
 WantedBy=multi-user.target

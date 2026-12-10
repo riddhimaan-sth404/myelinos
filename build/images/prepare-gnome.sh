@@ -74,6 +74,17 @@ polkit.addRule(function(action, subject) {
     }
 });
 POLKIT
+    # Glycin decodes images in a bubblewrap sandbox. Where bwrap cannot create
+    # its namespaces every SVG icon fails to load. The documented opt-out is
+    # this exact value; a bare "1" is ignored by glycin.
+    install -d "$root$profile/usr/lib/environment.d"
+    printf 'GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n' >"$root$profile/usr/lib/environment.d/90-glycin.conf"
+    if [[ -f $root/etc/environment ]]; then
+        grep -q GLYCIN_DISABLE_SANDBOX "$root/etc/environment" ||
+            printf 'GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n' >>"$root/etc/environment"
+    else
+        printf 'GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n' >"$root/etc/environment"
+    fi
     ln -sfn /usr/lib/systemd/system/graphical.target "$root/etc/systemd/system/default.target"
     mount -t overlay overlay -o "lowerdir=$root$profile/usr:$root/usr" "$root/usr"
     destination=$profile$schemas
@@ -94,11 +105,27 @@ else
 fi
 chroot "$root" /bin/sh -eu -c '
     prefix=$1
-    XDG_DATA_DIRS="$prefix/usr/share:/usr/share" update-mime-database -n "$prefix/usr/share/mime"
+    # Always rebuild: with -n the database is skipped whenever the packaged
+    # version file is newer, which silently leaves the system without one.
+    XDG_DATA_DIRS="$prefix/usr/share:/usr/share" update-mime-database "$prefix/usr/share/mime"
+    test -s "$prefix/usr/share/mime/mime.cache" || {
+        echo "MIME database was not generated under $prefix/usr/share/mime" >&2
+        exit 1
+    }
     update-desktop-database "$prefix/usr/share/applications"
     for theme in "$prefix"/usr/share/icons/*; do
-        if test -f "$theme/index.theme"; then gtk-update-icon-cache -f "$theme"; fi
+        if test -f "$theme/index.theme"; then gtk-update-icon-cache -f "$theme" || true; fi
     done
+    # Inside this chroot /usr is the merged system, so the loader tools may
+    # come from the base root rather than the profile. The generated cache is
+    # written into the profile so it shadows the base copy at runtime.
+    if [ -x /usr/bin/gdk-pixbuf-query-loaders ] && [ -d /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders ]; then
+        mkdir -p "$prefix/usr/lib/gdk-pixbuf-2.0/2.10.0"
+        GDK_PIXBUF_MODULEDIR=/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders \
+        /usr/bin/gdk-pixbuf-query-loaders >"$prefix/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" 2>/dev/null || true
+    else
+        echo "WARNING: gdk-pixbuf loaders not found; icons may not render." >&2
+    fi
     if test -d "$prefix/usr/lib/gio/modules"; then gio-querymodules "$prefix/usr/lib/gio/modules"; fi
 ' sh "$prefix"
 chroot "$root" /usr/bin/glib-compile-schemas --strict --targetdir="$destination" "$schemas"

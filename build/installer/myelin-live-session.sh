@@ -21,8 +21,8 @@ export GDK_BACKEND=wayland
 export LIBSEAT_BACKEND="${LIBSEAT_BACKEND:-builtin}"
 # Allow Mesa's software renderer; machines with a working GPU still use it.
 export WLR_RENDERER_ALLOW_SOFTWARE="${WLR_RENDERER_ALLOW_SOFTWARE:-1}"
-export LANG="${LANG:-C}"
-export LC_ALL="${LC_ALL:-C}"
+export LANG="${LANG:-C.UTF-8}"
+export LC_ALL="${LC_ALL:-C.UTF-8}"
 export HOME="${HOME:-/root}"
 export MYELIN_MEDIA="${MYELIN_MEDIA:-/run/media}"
 # Fontconfig needs somewhere to write its cache in the read-only-ish initramfs.

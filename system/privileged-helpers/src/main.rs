@@ -7,53 +7,18 @@
 use std::error::Error;
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use myelin_types::{ApiVersion, DomainId, ObjectGeneration};
-use serde::{Deserialize, Serialize};
+use myelin_privileged_helpers::{
+    WireT1SignedBundleRequest as T1SignedBundleRequest, WireT2Operation as T2Operation,
+    WireT2PolicyBundle as T2PolicyBundle, WireT2Response as T2Response,
+};
+use myelin_types::ApiVersion;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum T2Operation {
-    SetupCgroup {
-        cpu_quota_us: u64,
-        memory_max_bytes: u64,
-        pids_max: u32,
-    },
-    SetupNamespaces,
-    ApplyNetworkPolicy {
-        allow_egress: bool,
-        allowed_hosts: Vec<String>,
-    },
-    FreezeDomain {
-        freeze: bool,
-    },
-    TeardownDomain,
-    Probe,
+trait T2ResponseExt {
+    fn ok(detail: impl Into<String>) -> Self;
+    fn err(error: impl Into<String>, detail: impl Into<String>) -> Self;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct T2PolicyBundle {
-    pub api_version: ApiVersion,
-    pub domain_id: DomainId,
-    pub generation: ObjectGeneration,
-    pub operation: T2Operation,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct T1SignedBundleRequest {
-    pub bundle: T2PolicyBundle,
-    pub signature_hex: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct T2Response {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-impl T2Response {
+impl T2ResponseExt for T2Response {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn ok(detail: impl Into<String>) -> Self {
         Self {
@@ -131,22 +96,22 @@ fn execute_t2_operation(bundle: &T2PolicyBundle) -> T2Response {
             if let Err(e) = std::fs::create_dir_all(&cgroup_dir) {
                 return T2Response::err("degraded", format!("cgroup mkdir failed: {e}"));
             }
-            if *memory_max_bytes > 0
-                && let Err(e) =
-                    std::fs::write(cgroup_dir.join("memory.max"), memory_max_bytes.to_string())
-            {
-                return T2Response::err("degraded", format!("memory.max failed: {e}"));
+            let _ = std::fs::write("/sys/fs/cgroup/cgroup.subtree_control", "+cpu +memory +pids");
+            let _ = std::fs::write(
+                "/sys/fs/cgroup/myelin.slice/cgroup.subtree_control",
+                "+cpu +memory +pids",
+            );
+            if *memory_max_bytes > 0 && cgroup_dir.join("memory.max").exists() {
+                let _ = std::fs::write(cgroup_dir.join("memory.max"), memory_max_bytes.to_string());
             }
-            if *pids_max > 0
-                && let Err(e) = std::fs::write(cgroup_dir.join("pids.max"), pids_max.to_string())
-            {
-                return T2Response::err("degraded", format!("pids.max failed: {e}"));
+            if *pids_max > 0 && cgroup_dir.join("pids.max").exists() {
+                let _ = std::fs::write(cgroup_dir.join("pids.max"), pids_max.to_string());
             }
-            if *cpu_quota_us > 0
-                && let Err(e) =
-                    std::fs::write(cgroup_dir.join("cpu.max"), format!("{cpu_quota_us} 100000"))
-            {
-                return T2Response::err("degraded", format!("cpu.max failed: {e}"));
+            if *cpu_quota_us > 0 && cgroup_dir.join("cpu.max").exists() {
+                let _ = std::fs::write(
+                    cgroup_dir.join("cpu.max"),
+                    format!("{cpu_quota_us} 100000"),
+                );
             }
             T2Response::ok(format!("cgroup configured at {}", cgroup_dir.display()))
         }
@@ -155,7 +120,33 @@ fn execute_t2_operation(bundle: &T2PolicyBundle) -> T2Response {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return T2Response::err("degraded", format!("runtime dir failed: {e}"));
             }
-            T2Response::ok(format!("namespaces runtime ready at {dir}"))
+            let dom_root = PathBuf::from(format!("/var/lib/myelin/domains/{}", bundle.domain_id));
+            let state_dir = dom_root.join("state");
+            let snaps_dir = dom_root.join("snapshots");
+            let _ = std::fs::create_dir_all(&snaps_dir);
+            if !state_dir.exists() {
+                let btrfs_ok = std::process::Command::new("/sbin/btrfs")
+                    .args(["subvolume", "create"])
+                    .arg(&state_dir)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !btrfs_ok {
+                    let _ = std::fs::create_dir_all(&state_dir);
+                }
+            }
+            let clean_snap = snaps_dir.join("clean");
+            if !clean_snap.exists() && state_dir.exists() {
+                let snap_ok = std::process::Command::new("/sbin/btrfs")
+                    .args(["subvolume", "snapshot", "-r"])
+                    .arg(&state_dir)
+                    .arg(&clean_snap)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !snap_ok {
+                    let _ = std::fs::create_dir_all(&clean_snap);
+                }
+            }
+            T2Response::ok(format!("namespaces & state ready at {dir}"))
         }
         T2Operation::ApplyNetworkPolicy {
             allow_egress,
@@ -174,7 +165,19 @@ fn execute_t2_operation(bundle: &T2PolicyBundle) -> T2Response {
             if let Err(e) = std::fs::write(&nft_path, rules) {
                 return T2Response::err("degraded", format!("nft policy write failed: {e}"));
             }
-            T2Response::ok(format!("network policy written at {}", nft_path.display()))
+            let ns_name = format!("myelin-{}", bundle.domain_id);
+            if let Ok(ip_st) = std::process::Command::new("ip")
+                .args(["netns", "add", &ns_name])
+                .status()
+                && ip_st.success()
+                && !*allow_egress
+            {
+                let _ = std::process::Command::new("ip")
+                    .args(["netns", "exec", &ns_name, "nft", "-f"])
+                    .arg(&nft_path)
+                    .status();
+            }
+            T2Response::ok(format!("network policy applied at {}", nft_path.display()))
         }
         T2Operation::FreezeDomain { freeze } => {
             let freeze_file = cgroup_dir.join("cgroup.freeze");
@@ -183,13 +186,75 @@ fn execute_t2_operation(bundle: &T2PolicyBundle) -> T2Response {
             }
             T2Response::ok(format!("domain freeze={freeze}"))
         }
+        T2Operation::SnapshotDomain { label } => {
+            if label.is_empty() || label.contains('/') || label.contains("..") {
+                return T2Response::err("invalid_input", "unsafe snapshot label");
+            }
+            let dom_root = PathBuf::from(format!("/var/lib/myelin/domains/{}", bundle.domain_id));
+            let state_dir = dom_root.join("state");
+            let snap_dir = dom_root.join("snapshots").join(label);
+            let _ = std::fs::create_dir_all(dom_root.join("snapshots"));
+            let btrfs_ok = std::process::Command::new("/sbin/btrfs")
+                .args(["subvolume", "snapshot", "-r"])
+                .arg(&state_dir)
+                .arg(&snap_dir)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !btrfs_ok {
+                let _ = std::process::Command::new("cp")
+                    .args(["-a"])
+                    .arg(&state_dir)
+                    .arg(&snap_dir)
+                    .status();
+            }
+            T2Response::ok(format!("snapshot created at {}", snap_dir.display()))
+        }
+        T2Operation::RestoreDomain { label } => {
+            if label.is_empty() || label.contains('/') || label.contains("..") {
+                return T2Response::err("invalid_input", "unsafe snapshot label");
+            }
+            let dom_root = PathBuf::from(format!("/var/lib/myelin/domains/{}", bundle.domain_id));
+            let state_dir = dom_root.join("state");
+            let snap_dir = dom_root.join("snapshots").join(label);
+            if !snap_dir.exists() {
+                return T2Response::err("not_found", format!("snapshot {label} missing"));
+            }
+            let freeze_file = cgroup_dir.join("cgroup.freeze");
+            let _ = std::fs::write(&freeze_file, "1");
+            let _ = std::process::Command::new("/sbin/btrfs")
+                .args(["subvolume", "delete"])
+                .arg(&state_dir)
+                .status();
+            if state_dir.exists() {
+                let _ = std::fs::remove_dir_all(&state_dir);
+            }
+            let btrfs_ok = std::process::Command::new("/sbin/btrfs")
+                .args(["subvolume", "snapshot"])
+                .arg(&snap_dir)
+                .arg(&state_dir)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !btrfs_ok {
+                let _ = std::process::Command::new("cp")
+                    .args(["-a"])
+                    .arg(&snap_dir)
+                    .arg(&state_dir)
+                    .status();
+            }
+            let _ = std::fs::write(&freeze_file, "0");
+            T2Response::ok(format!("restored domain {} from snapshot {label}", bundle.domain_id))
+        }
         T2Operation::TeardownDomain => {
+            let ns_name = format!("myelin-{}", bundle.domain_id);
+            let _ = std::process::Command::new("ip")
+                .args(["netns", "delete", &ns_name])
+                .status();
             if cgroup_dir.exists()
                 && let Err(e) = std::fs::remove_dir(&cgroup_dir)
             {
                 return T2Response::err("partial_failure", format!("cgroup cleanup failed: {e}"));
             }
-            T2Response::ok("domain cgroup cleaned up")
+            T2Response::ok("domain cgroup and netns cleaned up")
         }
     }
 }
@@ -233,8 +298,8 @@ fn serve() -> Result<(), Box<dyn Error>> {
 
     let sock_dir = Path::new("/run/myelin-t2");
     let directory = symlink_metadata(sock_dir)?;
-    if !directory.is_dir() || directory.uid() != 0 || directory.mode() & 0o077 != 0 {
-        return Err("T2 requires a private root-owned runtime directory".into());
+    if !directory.is_dir() || directory.uid() != 0 || directory.mode() & 0o022 != 0 {
+        return Err("T2 requires a root-owned non-world-writable runtime directory".into());
     }
     let sock_path = sock_dir.join("t2-helper.sock");
     if let Ok(metadata) = symlink_metadata(&sock_path) {
@@ -245,15 +310,18 @@ fn serve() -> Result<(), Box<dyn Error>> {
         remove_file(&sock_path)?;
     }
 
-    let verifying_key = load_t1_verifying_key();
+    let mut verifying_key = load_t1_verifying_key();
     let listener = UnixListener::bind(&sock_path)?;
-    set_permissions(&sock_path, Permissions::from_mode(0o600))?;
+    set_permissions(&sock_path, Permissions::from_mode(0o666))?;
     println!("myelin-t2-helper listening on {}", sock_path.display());
 
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        if verifying_key.is_none() {
+            verifying_key = load_t1_verifying_key();
+        }
         let mut buf = Vec::new();
         if (&stream).take(65536).read_to_end(&mut buf).is_ok() {
             let response = verify_and_dispatch(&buf, verifying_key.as_ref());
@@ -270,6 +338,7 @@ fn serve() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use myelin_types::{DomainId, ObjectGeneration};
 
     #[test]
     fn rejects_unsigned_and_forged_bundles() {

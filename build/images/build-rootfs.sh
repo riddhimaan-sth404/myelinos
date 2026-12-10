@@ -37,6 +37,18 @@ done
 install -Dm755 desktop/myelin-security-center.py "$stage/usr/bin/myelin-security-center"
 install -Dm644 desktop/org.myelinos.SecurityCenter.desktop "$stage/usr/share/applications/org.myelinos.SecurityCenter.desktop"
 install -Dm644 build/bootstrap/lfs-manifest.toml "$stage/usr/share/myelin/build-profile.toml"
+# Glycin sandboxes image decoding with bubblewrap. Where bwrap cannot create
+# its namespaces every SVG icon fails. The documented opt-out is this exact
+# value; a bare "1" is ignored by glycin.
+install -Dm644 /dev/stdin "$stage/usr/lib/environment.d/90-glycin.conf" <<'ENV'
+GLYCIN_DISABLE_SANDBOX=i-know-the-risks
+ENV
+if [[ -f $stage/etc/environment ]]; then
+    grep -q GLYCIN_DISABLE_SANDBOX "$stage/etc/environment" ||
+        printf 'GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n' >>"$stage/etc/environment"
+else
+    printf 'GLYCIN_DISABLE_SANDBOX=i-know-the-risks\n' >"$stage/etc/environment"
+fi
 mkdir -p "$stage/etc/systemd/system/multi-user.target.wants"
 mkdir -p "$stage/etc/systemd/system/sysinit.target.wants"
 mkdir -p "$stage/etc/systemd/system/graphical.target.wants"
@@ -76,3 +88,34 @@ PRETTY_NAME="MyelinOS (LFS development build)"
 IDENTITY
 ln -sfn ../usr/lib/os-release /etc/os-release
 GUEST
+
+# Compile the desktop caches inside every profile overlay so the installed
+# system has working MIME detection and icons. update-mime-database is run
+# without -n: with it, the database is skipped whenever the packaged version
+# file is newer, leaving the system without any MIME database.
+for overlay in "$root"/var/lib/myelin/store/profiles/*/overlay; do
+    [[ -d $overlay/usr ]] || continue
+    if [[ -d $overlay/usr/share/mime/packages ]]; then
+        command -v update-mime-database >/dev/null || {
+            echo "update-mime-database is required to finalize the desktop image." >&2; exit 1;
+        }
+        "${priv[@]}" update-mime-database "$overlay/usr/share/mime"
+        [[ -s $overlay/usr/share/mime/mime.cache ]] || {
+            echo "MIME database was not generated for $overlay" >&2; exit 1;
+        }
+    fi
+    if [[ -d $overlay/usr/share/applications ]] && command -v update-desktop-database >/dev/null; then
+        "${priv[@]}" update-desktop-database "$overlay/usr/share/applications" || true
+    fi
+    for theme in "$overlay"/usr/share/icons/*; do
+        [[ -f $theme/index.theme ]] || continue
+        if command -v gtk-update-icon-cache >/dev/null; then
+            "${priv[@]}" gtk-update-icon-cache -f "$theme" >/dev/null 2>&1 || true
+        fi
+    done
+    loaders=$overlay/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders
+    if [[ -d $loaders ]] && command -v gdk-pixbuf-query-loaders >/dev/null; then
+        GDK_PIXBUF_MODULEDIR=$loaders "${priv[@]}" gdk-pixbuf-query-loaders \
+            >"$overlay/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" || true
+    fi
+done

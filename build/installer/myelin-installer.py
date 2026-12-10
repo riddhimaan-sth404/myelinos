@@ -9,8 +9,10 @@ import json
 import math
 import os
 import platform
+import pty
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -1049,10 +1051,11 @@ class DiskInfo:
     removable: bool
     partitions: int = 0
     operating_systems: list[str] = field(default_factory=list)
+    partition_details: list[str] = field(default_factory=list)
 
 
 def parse_disks_json(text: str) -> list[DiskInfo]:
-    """Extract whole disks from `lsblk -J` output."""
+    """Extract whole disks and their partitions from `lsblk -J` output."""
     try:
         data = json.loads(text)
     except ValueError:
@@ -1065,10 +1068,16 @@ def parse_disks_json(text: str) -> list[DiskInfo]:
             continue
         children = device.get("children") or []
         systems = []
+        details = []
         for child in children:
+            c_name = child.get("name") or ""
+            c_size = int(child.get("size") or 0)
             fstype = (child.get("fstype") or "").lower()
-            if fstype in ("vfat", "ext4", "btrfs", "xfs", "ntfs", "exfat"):
+            label = (child.get("label") or "").strip()
+            if fstype and fstype not in systems:
                 systems.append(fstype)
+            part_desc = f"{c_name} ({human_bytes(c_size)} {fstype or 'unformatted'}{f' [{label}]' if label else ''})"
+            details.append(part_desc)
             for grandchild in child.get("children") or []:
                 inner = (grandchild.get("fstype") or "").lower()
                 if inner and inner not in systems:
@@ -1082,6 +1091,7 @@ def parse_disks_json(text: str) -> list[DiskInfo]:
                 removable=str(device.get("rm", "0")) in ("1", "true", "True"),
                 partitions=len(children),
                 operating_systems=systems,
+                partition_details=details,
             )
         )
     disks.sort(key=lambda disk: disk.path)
@@ -1115,7 +1125,7 @@ def live_media_disk(media: str) -> str:
 def list_target_disks(media: str) -> list[DiskInfo]:
     try:
         result = subprocess.run(
-            ["lsblk", "-J", "-b", "-d", "-o", "NAME,TYPE,SIZE,MODEL,TRAN,RM,RO"],
+            ["lsblk", "-J", "-b", "-o", "NAME,TYPE,SIZE,MODEL,TRAN,RM,RO,FSTYPE,LABEL"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -1174,6 +1184,10 @@ class InstallEvent:
 def parse_install_line(line: str) -> InstallEvent:
     """Turn one privileged-script output line into a structured event."""
     line = line.strip()
+    if line.startswith("/sbin/tar: "):
+        line = line.removeprefix("/sbin/tar: ").strip()
+    elif line.startswith("tar: "):
+        line = line.removeprefix("tar: ").strip()
     if line == "MYELIN_STAGE SYNC":
         return InstallEvent(kind="sync")
     if line.startswith("MYELIN_STAGE INSTALL "):
@@ -1250,13 +1264,83 @@ class StorageInfo:
     btrfs: bool = False
 
 
+def _read_proc_meminfo() -> tuple[int, int]:
+    total = 0
+    avail = 0
+    free = 0
+    buffers = 0
+    cached = 0
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            key = parts[0].rstrip(":")
+            val_bytes = int(parts[1]) * 1024
+            if key == "MemTotal":
+                total = val_bytes
+            elif key == "MemAvailable":
+                avail = val_bytes
+            elif key == "MemFree":
+                free = val_bytes
+            elif key == "Buffers":
+                buffers = val_bytes
+            elif key == "Cached":
+                cached = val_bytes
+    except (OSError, ValueError):
+        return 0, 0
+    if not avail:
+        avail = free + buffers + cached
+    return total, min(avail, total) if total else avail
+
+
+def detect_host_label() -> str:
+    invalid = {"", "(none)", "none", "localhost", "localhost.localdomain"}
+    node = platform.node().strip()
+    if node.lower() in invalid:
+        node = ""
+    if not node:
+        try:
+            etc_host = Path("/etc/hostname").read_text(encoding="utf-8", errors="replace").strip()
+            if etc_host.lower() not in invalid:
+                node = etc_host
+        except OSError:
+            pass
+    dmi_parts: list[str] = []
+    dmi_invalid = {
+        "",
+        "to be filled by o.e.m.",
+        "system product name",
+        "system manufacturer",
+        "default string",
+        "none",
+    }
+    for path in (
+        Path("/sys/class/dmi/id/sys_vendor"),
+        Path("/sys/class/dmi/id/product_name"),
+    ):
+        try:
+            val = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if val.lower() not in dmi_invalid and val not in dmi_parts:
+            if not dmi_parts or not val.lower().startswith(dmi_parts[0].lower()):
+                dmi_parts.append(val)
+    if not dmi_parts:
+        try:
+            dt_model = Path("/proc/device-tree/model").read_text(encoding="utf-8", errors="replace").strip("\x00 \n")
+            if dt_model:
+                dmi_parts.append(dt_model)
+        except OSError:
+            pass
+    hardware = " ".join(dmi_parts).strip()
+    if node and hardware:
+        return f"{node} ({hardware})"
+    return node or hardware or "myelinos-live"
+
+
 def read_storage_info() -> StorageInfo:
     info = StorageInfo()
-    try:
-        usage = shutil.disk_usage("/")
-        info.total, info.used, info.free = usage.total, usage.used, usage.free
-    except OSError:
-        pass
     try:
         result = subprocess.run(
             ["findmnt", "-n", "-o", "SOURCE,FSTYPE", "/"],
@@ -1273,6 +1357,21 @@ def read_storage_info() -> StorageInfo:
                 info.filesystem = parts[1]
     except (OSError, subprocess.SubprocessError):
         pass
+    is_ephemeral_live = info.filesystem.lower() in {"", "rootfs", "tmpfs", "ramfs", "initramfs"}
+    if is_ephemeral_live:
+        mem_total, mem_avail = _read_proc_meminfo()
+        if mem_total > 0:
+            info.total = mem_total
+            info.free = mem_avail
+            info.used = max(0, mem_total - mem_avail)
+            info.device = info.device or "Live RAM"
+            info.filesystem = info.filesystem or "tmpfs"
+    if info.total == 0:
+        try:
+            usage = shutil.disk_usage("/")
+            info.total, info.used, info.free = usage.total, usage.used, usage.free
+        except OSError:
+            pass
     info.btrfs = info.filesystem == "btrfs" or Path("/etc/timeshift/timeshift.json").is_file()
     return info
 
@@ -1515,8 +1614,18 @@ def backend_command(plan: "ApplyPlan") -> list[str]:
         command.append("--timeshift")
     else:
         command.append("--no-timeshift")
-    if plan.pkg_pairs:
-        command += ["--pkg-list", "/run/myelin-installer-packages.txt"]
+    if plan.online:
+        if plan.pkg_pairs:
+            command += ["--pkg-list", "/run/myelin-installer-packages.txt"]
+    else:
+        command.append("--offline")
+    if plan.root_part:
+        command += ["--root-part", plan.root_part]
+        command += ["--format-root", "1" if plan.format_root else "0"]
+    if plan.esp_part:
+        command += ["--esp-part", plan.esp_part]
+    if plan.home_part:
+        command += ["--home-part", plan.home_part]
     return command
 
 
@@ -1525,6 +1634,10 @@ class ApplyPlan:
     nickname: str = ""
     disk: str = ""
     root_fs: str = "btrfs"
+    root_part: str = ""
+    esp_part: str = ""
+    home_part: str = ""
+    format_root: bool = True
     timezone: str = "UTC"
     locale: str = "en_US.UTF-8"
     username: str = ""
@@ -1532,6 +1645,7 @@ class ApplyPlan:
     root_password: str = ""
     bundles: list[str] = field(default_factory=list)
     pkg_pairs: list[tuple[str, str]] = field(default_factory=list)
+    online: bool = False
     scheme: str = "prefer-dark"
     accent: str = "blue"
     win_layout: str = ":minimize,maximize,close"
@@ -2368,6 +2482,8 @@ class InstallerWindow(Gtk.ApplicationWindow):
         self.scheme_selected = "dark"
         self.accent_selected = "blue"
         self.tier_selected = "standard"
+        # Offline by default: install only what the medium already provides.
+        self.online_install = False
         self.sub_checks: list[tuple[str, str, list[str], Gtk.CheckButton, Gtk.CheckButton]] = []
         self.group_map: dict[str, tuple[Gtk.CheckButton, list[Gtk.CheckButton]]] = {}
         self.review_values: dict[str, Gtk.Label] = {}
@@ -2428,6 +2544,12 @@ class InstallerWindow(Gtk.ApplicationWindow):
         self.stepper = Stepper(STEPS, on_select=self._on_step_clicked)
         pane_scroller.set_child(self.stepper)
         left_pane.append(pane_scroller)
+
+        term_btn = Gtk.Button(label="Open Terminal (Shell)")
+        term_btn.add_css_class("myelin-btn-secondary")
+        term_btn.set_tooltip_text("Open a live root shell to configure disks, partitions, or network manually (Shift+F10)")
+        term_btn.connect("clicked", lambda _b: self._launch_terminal())
+        left_pane.append(term_btn)
 
         status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.step_pill = Gtk.Label(label=f"Step 1 of {len(STEPS)}", xalign=0, hexpand=True)
@@ -2587,16 +2709,35 @@ class InstallerWindow(Gtk.ApplicationWindow):
         cols.attach(left_col, 0, 0, 1, 1)
 
         storage = read_storage_info()
+        mem_total, mem_avail = _read_proc_meminfo()
+        is_live = storage.filesystem.lower() in {"", "rootfs", "tmpfs", "ramfs", "initramfs"}
+        if is_live:
+            media_root = getattr(self, "media_root", os.environ.get("MYELIN_MEDIA", "/run/media"))
+            disks = list_target_disks(media_root)
+            if len(disks) == 1:
+                storage_value = f"{human_bytes(disks[0].size)} ({disks[0].path})"
+            elif disks:
+                storage_value = f"{human_bytes(sum(d.size for d in disks))} ({len(disks)} drives)"
+            else:
+                storage_value = "No target drives detected"
+        else:
+            storage_value = (
+                f"{human_bytes(storage.free)} free of {human_bytes(storage.total)}"
+                if storage.total
+                else "Unavailable"
+            )
+        memory_value = (
+            f"{human_bytes(mem_avail)} free of {human_bytes(mem_total)}"
+            if mem_total
+            else "Unavailable"
+        )
         overview = self._section("About this machine")
         grid = Gtk.Grid(column_spacing=12, row_spacing=8)
         rows = [
-            ("computer-symbolic", "Host", platform.node() or "myelinos"),
+            ("computer-symbolic", "Host", detect_host_label()),
             ("application-x-executable-symbolic", "Kernel", platform.release() or "unknown"),
-            (
-                "drive-harddisk-symbolic",
-                "Live space",
-                f"{human_bytes(storage.free)} free of {human_bytes(storage.total)}" if storage.total else "Unavailable",
-            ),
+            ("drive-harddisk-symbolic", "Storage", storage_value),
+            ("media-memory-symbolic", "Memory", memory_value),
             ("security-high-symbolic", "Recovery", "Btrfs snapshots ready" if storage.btrfs else "Standard filesystem"),
         ]
         for r_idx, (icon_name, label, value) in enumerate(rows):
@@ -2808,6 +2949,47 @@ class InstallerWindow(Gtk.ApplicationWindow):
             "Choose any extra software bundles you'd like pre-installed. Everything here is optional.",
         )
 
+        source = self._section(
+            "Installation source",
+            "Offline installs exactly what was prepared on this medium. Online can download the selected software.",
+        )
+        source_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.offline_choice = ChoiceCard(
+            "offline",
+            "Offline",
+            "Copy the prepared system; never contact the network.",
+            "myelin-disk-symbolic",
+            "Recommended",
+        )
+        self.online_choice = ChoiceCard(
+            "online",
+            "Online",
+            "Download the selected software during installation.",
+            "network-wireless-symbolic",
+        )
+        self.online_choice.set_group(self.offline_choice)
+        self.offline_choice.connect("toggled", self._on_source_toggled)
+        self.online_choice.connect("toggled", self._on_source_toggled)
+        source_row.append(self.offline_choice)
+        source_row.append(self.online_choice)
+        source.append(source_row)
+        if Path(media_root(), "setup", "netinstall").is_file():
+            netinstall_note = Gtk.Label(
+                label=(
+                    "This medium omits the desktop packages. An offline installation would be "
+                    "incomplete, so Online is preselected."
+                ),
+                xalign=0,
+                wrap=True,
+            )
+            netinstall_note.add_css_class("myelin-warn-banner")
+            source.append(netinstall_note)
+            self.online_choice.set_active(True)
+            self.online_install = True
+        else:
+            self.offline_choice.set_active(True)
+        box.append(source)
+
         summary_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.bundle_summary = Gtk.Label(label="No extra packages selected", xalign=0)
         self.bundle_summary.add_css_class("myelin-pill")
@@ -2873,6 +3055,11 @@ class InstallerWindow(Gtk.ApplicationWindow):
         drives_card = self._section("Available drives", "Select a target drive below.")
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         header.append(Gtk.Box(hexpand=True))
+        part_btn = Gtk.Button(label="Partition Tool")
+        part_btn.add_css_class("myelin-btn-ghost")
+        part_btn.set_tooltip_text("Open cfdisk in a terminal to inspect or edit partitions")
+        part_btn.connect("clicked", self._on_open_partition_tool)
+        header.append(part_btn)
         refresh = Gtk.Button(label="Refresh")
         refresh.add_css_class("myelin-btn-ghost")
         refresh.connect("clicked", self._on_refresh_disks)
@@ -2893,6 +3080,22 @@ class InstallerWindow(Gtk.ApplicationWindow):
         )
         fs_card.append(self._labeled_control("Root filesystem", self.fs_seg))
         right_col.append(fs_card)
+
+        self.custom_root_part = ""
+        self.custom_esp_part = ""
+        self.custom_home_part = ""
+        self.custom_format_root = True
+
+        self.custom_part_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.custom_part_box.add_css_class("myelin-info-banner")
+        self.custom_part_label = Gtk.Label(label="", xalign=0, wrap=True, hexpand=True)
+        reset_part_btn = Gtk.Button(label="Erase Whole Disk Instead")
+        reset_part_btn.add_css_class("myelin-btn-ghost")
+        reset_part_btn.connect("clicked", self._on_reset_custom_partitions)
+        self.custom_part_box.append(self.custom_part_label)
+        self.custom_part_box.append(reset_part_btn)
+        self.custom_part_box.set_visible(False)
+        right_col.append(self.custom_part_box)
 
         confirm = self._section(
             "Safety check",
@@ -2917,7 +3120,18 @@ class InstallerWindow(Gtk.ApplicationWindow):
             return False, "Select a disk first."
         if value != self.selected_disk.path:
             return False, f"Type {self.selected_disk.path} exactly to confirm."
+        if self.custom_root_part:
+            return True, f"Confirmed. Using custom root {self.custom_root_part}."
         return True, "Confirmed. This disk will be erased."
+
+    def _on_reset_custom_partitions(self, _button=None) -> None:
+        self.custom_root_part = ""
+        self.custom_esp_part = ""
+        self.custom_home_part = ""
+        self.custom_format_root = True
+        self.custom_part_box.set_visible(False)
+        self.disk_confirm.entry.set_text("")
+        self._validate_inputs()
 
     def _on_refresh_disks(self, _button=None) -> None:
         self.disk_confirm.entry.set_text("")
@@ -2937,12 +3151,13 @@ class InstallerWindow(Gtk.ApplicationWindow):
             return
         group = None
         for disk in disks:
-            systems = ", ".join(disk.operating_systems) if disk.operating_systems else "Empty"
             bus = disk.transport or "unknown bus"
-            body = (
-                f"{human_bytes(disk.size)} - {bus} - "
-                f"{disk.partitions} partition(s) - existing: {systems}"
-            )
+            if disk.partition_details:
+                part_summary = ", ".join(disk.partition_details)
+                body = f"{human_bytes(disk.size)} - {bus} - {disk.partitions} partition(s):\n{part_summary}"
+            else:
+                systems = ", ".join(disk.operating_systems) if disk.operating_systems else "Empty"
+                body = f"{human_bytes(disk.size)} - {bus} - {disk.partitions} partition(s) - existing: {systems}"
             card = ChoiceCard(disk.path, f"{disk.model}  ({disk.path})", body, "myelin-disk-symbolic")
             if "usb" in disk.transport or disk.removable:
                 card.set_tooltip_text("Removable disk")
@@ -2958,7 +3173,13 @@ class InstallerWindow(Gtk.ApplicationWindow):
         if not button.get_active():
             return
         self.selected_disk = disk
-        self.disk_confirm.entry.set_text("")
+        if not getattr(self, "_applying_custom_parts", False):
+            self.custom_root_part = ""
+            self.custom_esp_part = ""
+            self.custom_home_part = ""
+            self.custom_format_root = True
+            self.custom_part_box.set_visible(False)
+            self.disk_confirm.entry.set_text("")
         self._validate_inputs()
 
     def _build_account_page(self) -> Gtk.Widget:
@@ -3126,6 +3347,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
         software = self._section("Apps & tools")
         software.append(self._review_row("Profiles", "profiles", 5))
         software.append(self._review_row("Packages", "packages", 5))
+        software.append(self._review_row("Package source", "source", 5))
         right_col.append(software)
 
         developer = self._section("Developer setup")
@@ -3421,16 +3643,518 @@ class InstallerWindow(Gtk.ApplicationWindow):
         self._editing_from_review = True
         self._select_step(step, STEPS[step].id)
 
-    def _launch_terminal(self) -> None:
+    def _on_open_partition_tool(self, _button=None) -> None:
+        self._open_partition_tool_dialog()
+
+    def _open_partition_tool_dialog(self) -> None:
+        disks = list_target_disks(self.media_root)
+        if not disks:
+            self._launch_terminal()
+            return
+
+        win = Gtk.Window(
+            title="Easy Partition Tool",
+            transient_for=self,
+            default_width=860,
+            default_height=560,
+        )
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_margin_top(14)
+        root.set_margin_bottom(14)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
+
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        top_bar.append(Gtk.Label(label="Drive:", xalign=0))
+        disk_labels = [f"{d.model} ({d.path}) - {human_bytes(d.size)}" for d in disks]
+        disk_dd = Gtk.DropDown.new_from_strings(disk_labels)
+        disk_dd.set_hexpand(True)
+        if self.selected_disk is not None:
+            for idx, d in enumerate(disks):
+                if d.path == self.selected_disk.path:
+                    disk_dd.set_selected(idx)
+                    break
+        top_bar.append(disk_dd)
+
+        auto_btn = Gtk.Button(label="Auto-Setup Drive (Guided)")
+        auto_btn.add_css_class("myelin-btn-primary")
+        top_bar.append(auto_btn)
+
+        adv_btn = Gtk.Button(label="Advanced (cfdisk)")
+        adv_btn.add_css_class("myelin-btn-ghost")
+        top_bar.append(adv_btn)
+        root.append(top_bar)
+
+        hint = Gtk.Label(
+            label="Pick a partition to use for System (/) and EFI Boot (/boot/efi), or click Auto-Setup Drive for a 1-click GPT layout.",
+            xalign=0,
+            wrap=True,
+        )
+        hint.add_css_class("myelin-muted")
+        root.append(hint)
+
+        bar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        bar_box.set_size_request(-1, 34)
+        root.append(bar_box)
+
+        scroller = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        part_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        scroller.set_child(part_list)
+        root.append(scroller)
+
+        status_lbl = Gtk.Label(label="", xalign=0, wrap=True)
+        status_lbl.add_css_class("myelin-muted")
+        root.append(status_lbl)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        add_btn = Gtk.Button(label="+ New Partition")
+        add_btn.add_css_class("myelin-btn-secondary")
+        edit_btn = Gtk.Button(label="Assign / Format")
+        edit_btn.add_css_class("myelin-btn-secondary")
+        del_btn = Gtk.Button(label="- Delete")
+        del_btn.add_css_class("myelin-btn-ghost")
+        spacer = Gtk.Box(hexpand=True)
+        cancel_btn = Gtk.Button(label="Cancel")
+        cancel_btn.add_css_class("myelin-btn-ghost")
+        apply_btn = Gtk.Button(label="Use These Partitions")
+        apply_btn.add_css_class("myelin-btn-primary")
+        for b in (add_btn, edit_btn, del_btn, spacer, cancel_btn, apply_btn):
+            btn_row.append(b)
+        root.append(btn_row)
+        win.set_child(root)
+
+        state: dict = {
+            "parts": [],
+            "selected": None,
+            "roles": {},
+            "format": {},
+            "fs": {},
+        }
+        if self.custom_root_part:
+            state["roles"][self.custom_root_part] = "/"
+            state["format"][self.custom_root_part] = self.custom_format_root
+            state["fs"][self.custom_root_part] = self.fs_seg.get_selected() or "btrfs"
+        if self.custom_esp_part:
+            state["roles"][self.custom_esp_part] = "/boot/efi"
+        if self.custom_home_part:
+            state["roles"][self.custom_home_part] = "/home"
+
+        def current_disk() -> DiskInfo:
+            return disks[disk_dd.get_selected()]
+
+        def read_partitions(disk_path: str) -> list[dict]:
+            res = subprocess.run(
+                ["lsblk", "-J", "-b", "-o", "NAME,PATH,SIZE,FSTYPE,PARTTYPENAME,MOUNTPOINT", disk_path],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                return []
+            try:
+                data = json.loads(res.stdout)
+            except ValueError:
+                return []
+            devs = data.get("blockdevices", [])
+            if not devs:
+                return []
+            return devs[0].get("children", []) or []
+
+        def refresh_view() -> None:
+            for child in list(bar_box):
+                bar_box.remove(child)
+            for child in list(part_list):
+                part_list.remove(child)
+            d = current_disk()
+            parts = read_partitions(d.path)
+            state["parts"] = parts
+            if not parts:
+                lbl = Gtk.Label(
+                    label="This drive has no partitions yet. Click 'Auto-Setup Drive (Guided)' or '+ New Partition'.",
+                    xalign=0,
+                    wrap=True,
+                )
+                lbl.add_css_class("myelin-muted")
+                part_list.append(lbl)
+                bar_lbl = Gtk.Label(label=f"Unallocated: {human_bytes(d.size)}", hexpand=True)
+                bar_lbl.add_css_class("myelin-card")
+                bar_box.append(bar_lbl)
+                state["selected"] = None
+                return
+
+            used_bytes = sum(int(p.get("size") or 0) for p in parts)
+            for p in parts:
+                sz = int(p.get("size") or 0)
+                fs = p.get("fstype") or "unformatted"
+                name = p.get("name") or p.get("path")
+                chip = Gtk.Label(label=f"{name}\n{fs} ({human_bytes(sz)})", hexpand=True)
+                chip.add_css_class("myelin-card")
+                bar_box.append(chip)
+            if d.size > used_bytes + (8 * 1024 * 1024):
+                free_b = d.size - used_bytes
+                chip = Gtk.Label(label=f"Free\n{human_bytes(free_b)}", hexpand=True)
+                chip.add_css_class("myelin-muted")
+                bar_box.append(chip)
+
+            group = None
+            first_path = None
+            for p in parts:
+                ppath = p.get("path") or f"/dev/{p.get('name')}"
+                if first_path is None:
+                    first_path = ppath
+                sz = int(p.get("size") or 0)
+                fs = state["fs"].get(ppath) or p.get("fstype") or "unformatted"
+                role = state["roles"].get(ppath, "Unused")
+                fmt = "Format" if state["format"].get(ppath, role == "/") else "Keep"
+                title = f"{ppath}  ({human_bytes(sz)})"
+                subtitle = f"Filesystem: {fs}  ·  Mount: {role}  ·  {fmt}"
+                card = ChoiceCard(ppath, title, subtitle, "myelin-disk-symbolic")
+                if group is None:
+                    group = card
+                else:
+                    card.set_group(group)
+                if state["selected"] == ppath:
+                    card.set_active(True)
+                card.connect("toggled", lambda b, path=ppath: state.__setitem__("selected", path) if b.get_active() else None)
+                part_list.append(card)
+            if state["selected"] is None and first_path:
+                state["selected"] = first_path
+                if group is not None:
+                    group.set_active(True)
+
+        def on_auto_setup(_b=None) -> None:
+            d = current_disk()
+            status_lbl.set_text(f"Partitioning {d.path} with GPT (128 MiB EFI + Root)...")
+            script = "label: gpt\nsize=128MiB, type=uefi\ntype=linux\n"
+            res = subprocess.run(["/sbin/sfdisk", "--lock=yes", d.path], input=script, text=True, capture_output=True)
+            if res.returncode != 0:
+                status_lbl.set_text(f"Partitioning failed: {res.stderr.strip()}")
+                return
+            subprocess.run(["/sbin/blockdev", "--rereadpt", d.path], check=False)
+            time.sleep(0.5)
+            parts = read_partitions(d.path)
+            if len(parts) >= 2:
+                esp_p = parts[0].get("path")
+                root_p = parts[1].get("path")
+                subprocess.run(["/sbin/mkfs.fat", "-F", "32", esp_p], check=False)
+                state["roles"] = {esp_p: "/boot/efi", root_p: "/"}
+                state["format"] = {root_p: True, esp_p: False}
+                state["fs"] = {esp_p: "vfat", root_p: self.fs_seg.get_selected() or "btrfs"}
+                status_lbl.set_text(f"Ready: {esp_p} -> /boot/efi, {root_p} -> /")
+            refresh_view()
+
+        def on_add_part(_b=None) -> None:
+            d = current_disk()
+            dlg = Gtk.Window(title="New Partition", transient_for=win, modal=True, default_width=380)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.set_margin_top(14)
+            box.set_margin_bottom(14)
+            box.set_margin_start(14)
+            box.set_margin_end(14)
+            size_entry = Gtk.Entry()
+            size_entry.set_placeholder_text("Size in MiB (leave blank for all free space)")
+            fs_dd = Gtk.DropDown.new_from_strings(["btrfs", "ext4", "xfs", "vfat (EFI)"])
+            role_dd = Gtk.DropDown.new_from_strings(["/", "/boot/efi", "/home", "Unused"])
+            box.append(Gtk.Label(label="Size (MiB, optional):", xalign=0))
+            box.append(size_entry)
+            box.append(Gtk.Label(label="Filesystem:", xalign=0))
+            box.append(fs_dd)
+            box.append(Gtk.Label(label="Use as (Mount point):", xalign=0))
+            box.append(role_dd)
+            ok_b = Gtk.Button(label="Create Partition")
+            ok_b.add_css_class("myelin-btn-primary")
+            box.append(ok_b)
+            dlg.set_child(box)
+
+            def do_create(_btn=None) -> None:
+                sz = size_entry.get_text().strip()
+                fs_choice = ["btrfs", "ext4", "xfs", "vfat"][fs_dd.get_selected()]
+                role_choice = ["/", "/boot/efi", "/home", "Unused"][role_dd.get_selected()]
+                ptype = "uefi" if (fs_choice == "vfat" or role_choice == "/boot/efi") else "linux"
+                line = f"size={sz}MiB, type={ptype}\n" if sz.isdigit() else f"type={ptype}\n"
+                if not state["parts"]:
+                    line = "label: gpt\n" + line
+                    cmd = ["/sbin/sfdisk", "--lock=yes", d.path]
+                else:
+                    cmd = ["/sbin/sfdisk", "--append", "--lock=yes", d.path]
+                res = subprocess.run(cmd, input=line, text=True, capture_output=True)
+                if res.returncode != 0:
+                    status_lbl.set_text(f"Create failed: {res.stderr.strip()}")
+                    dlg.close()
+                    return
+                subprocess.run(["/sbin/blockdev", "--rereadpt", d.path], check=False)
+                time.sleep(0.5)
+                new_parts = read_partitions(d.path)
+                if new_parts:
+                    new_p = new_parts[-1].get("path")
+                    if fs_choice == "vfat":
+                        subprocess.run(["/sbin/mkfs.fat", "-F", "32", new_p], check=False)
+                    elif fs_choice == "ext4":
+                        subprocess.run(["/sbin/mke2fs", "-q", "-t", "ext4", new_p], check=False)
+                    elif fs_choice == "xfs" and os.path.exists("/sbin/mkfs.xfs"):
+                        subprocess.run(["/sbin/mkfs.xfs", "-f", new_p], check=False)
+                    elif fs_choice == "btrfs" and os.path.exists("/sbin/mkfs.btrfs"):
+                        subprocess.run(["/sbin/mkfs.btrfs", "-f", new_p], check=False)
+                    if role_choice != "Unused":
+                        for k, v in list(state["roles"].items()):
+                            if v == role_choice:
+                                del state["roles"][k]
+                        state["roles"][new_p] = role_choice
+                        state["format"][new_p] = role_choice == "/"
+                        state["fs"][new_p] = fs_choice
+                dlg.close()
+                refresh_view()
+
+            ok_b.connect("clicked", do_create)
+            dlg.present()
+
+        def on_edit_part(_b=None) -> None:
+            ppath = state.get("selected")
+            if not ppath:
+                status_lbl.set_text("Select a partition first.")
+                return
+            dlg = Gtk.Window(title=f"Configure {ppath}", transient_for=win, modal=True, default_width=360)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.set_margin_top(14)
+            box.set_margin_bottom(14)
+            box.set_margin_start(14)
+            box.set_margin_end(14)
+            role_opts = ["/", "/boot/efi", "/home", "Unused"]
+            role_dd = Gtk.DropDown.new_from_strings(role_opts)
+            cur_role = state["roles"].get(ppath, "Unused")
+            if cur_role in role_opts:
+                role_dd.set_selected(role_opts.index(cur_role))
+            fs_opts = ["btrfs", "ext4", "xfs", "vfat"]
+            fs_dd = Gtk.DropDown.new_from_strings(fs_opts)
+            cur_fs = state["fs"].get(ppath, "btrfs")
+            if cur_fs in fs_opts:
+                fs_dd.set_selected(fs_opts.index(cur_fs))
+            fmt_cb = Gtk.CheckButton(label="Format partition before installing")
+            fmt_cb.set_active(state["format"].get(ppath, True))
+            save_b = Gtk.Button(label="Save")
+            save_b.add_css_class("myelin-btn-primary")
+            for w in (Gtk.Label(label="Mount point:", xalign=0), role_dd, Gtk.Label(label="Filesystem:", xalign=0), fs_dd, fmt_cb, save_b):
+                box.append(w)
+            dlg.set_child(box)
+
+            def do_save(_btn=None) -> None:
+                r_val = role_opts[role_dd.get_selected()]
+                f_val = fs_opts[fs_dd.get_selected()]
+                if r_val == "Unused":
+                    state["roles"].pop(ppath, None)
+                else:
+                    for k, v in list(state["roles"].items()):
+                        if v == r_val:
+                            del state["roles"][k]
+                    state["roles"][ppath] = r_val
+                state["fs"][ppath] = f_val
+                state["format"][ppath] = fmt_cb.get_active()
+                dlg.close()
+                refresh_view()
+
+            save_b.connect("clicked", do_save)
+            dlg.present()
+
+        def on_del_part(_b=None) -> None:
+            ppath = state.get("selected")
+            d = current_disk()
+            if not ppath:
+                return
+            num = "".join(ch for ch in ppath.rsplit("/", 1)[-1] if ch.isdigit())
+            if not num:
+                return
+            subprocess.run(["/sbin/sfdisk", "--delete", d.path, num], check=False)
+            subprocess.run(["/sbin/blockdev", "--rereadpt", d.path], check=False)
+            state["roles"].pop(ppath, None)
+            state["selected"] = None
+            time.sleep(0.4)
+            refresh_view()
+
+        def on_apply_parts(_b=None) -> None:
+            d = current_disk()
+            root_p = next((p for p, r in state["roles"].items() if r == "/"), "")
+            esp_p = next((p for p, r in state["roles"].items() if r == "/boot/efi"), "")
+            home_p = next((p for p, r in state["roles"].items() if r == "/home"), "")
+            if not root_p:
+                status_lbl.set_text("Please assign at least one partition as '/' (System Root).")
+                return
+            self._applying_custom_parts = True
+            try:
+                self._refresh_disks()
+                for disk, card in self.disk_cards:
+                    if disk.path == d.path:
+                        card.set_active(True)
+                        self.selected_disk = disk
+                        break
+                self.custom_root_part = root_p
+                self.custom_esp_part = esp_p
+                self.custom_home_part = home_p
+                self.custom_format_root = state["format"].get(root_p, True)
+                chosen_fs = state["fs"].get(root_p)
+                if chosen_fs in ("btrfs", "ext4", "xfs"):
+                    self.fs_seg.set_selected(chosen_fs)
+                summary = f"Custom partitions: / -> {root_p}"
+                if esp_p:
+                    summary += f" · /boot/efi -> {esp_p}"
+                if home_p:
+                    summary += f" · /home -> {home_p}"
+                self.custom_part_label.set_text(summary)
+                self.custom_part_box.set_visible(True)
+                self.disk_confirm.entry.set_text(d.path)
+            finally:
+                self._applying_custom_parts = False
+            self._validate_inputs()
+            win.close()
+
+        disk_dd.connect("notify::selected", lambda _dd, _p: refresh_view())
+        auto_btn.connect("clicked", on_auto_setup)
+        adv_btn.connect("clicked", lambda _b: self._launch_terminal([shutil.which("cfdisk") or "/sbin/cfdisk", current_disk().path]))
+        add_btn.connect("clicked", on_add_part)
+        edit_btn.connect("clicked", on_edit_part)
+        del_btn.connect("clicked", on_del_part)
+        cancel_btn.connect("clicked", lambda _b: win.close())
+        apply_btn.connect("clicked", on_apply_parts)
+
+        refresh_view()
+        win.present()
+
+    def _launch_terminal(self, command: list[str] | None = None) -> None:
+        env = os.environ.copy()
+        env["PATH"] = "/bin:/sbin:/usr/bin:/usr/sbin"
+        env.setdefault("SHELL", "/bin/sh")
+        env.setdefault("HOME", "/root")
+        if env.get("LANG", "C") in ("", "C", "POSIX"):
+            env["LANG"] = "C.UTF-8"
+        if env.get("LC_ALL", "C") in ("", "C", "POSIX"):
+            env["LC_ALL"] = "C.UTF-8"
+        env["TERM"] = env.get("TERM") or "xterm-256color"
+        if command is None:
+            self._open_builtin_terminal(None, env)
+            return
         for terminal in ("foot", "kgx", "gnome-terminal", "xterm"):
-            path = shutil.which(terminal)
+            path = shutil.which(terminal, path=env["PATH"])
             if not path:
                 continue
+            argv = [path]
+            if command:
+                if terminal in ("foot", "xterm"):
+                    argv.extend(command)
+                else:
+                    argv.append("--")
+                    argv.extend(command)
+            elif terminal == "foot":
+                argv.append("/bin/sh")
             try:
-                subprocess.Popen([path], start_new_session=True)
+                proc = subprocess.Popen(argv, env=env, start_new_session=True)
+                time.sleep(0.15)
+                if proc.poll() not in (None, 0):
+                    continue
             except OSError:
                 continue
             return
+        self._open_builtin_terminal(command, env)
+
+    def _open_builtin_terminal(
+        self, command: list[str] | None = None, env: dict[str, str] | None = None
+    ) -> None:
+        win = Gtk.Window(
+            title="MyelinOS Live Shell",
+            transient_for=self,
+            default_width=860,
+            default_height=520,
+        )
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_margin_top(10)
+        root.set_margin_bottom(10)
+        root.set_margin_start(10)
+        root.set_margin_end(10)
+
+        scroller = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        view = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.CHAR)
+        buf = view.get_buffer()
+        scroller.set_child(view)
+        root.append(scroller)
+
+        ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cmd_entry = Gtk.Entry(hexpand=True)
+        cmd_entry.set_placeholder_text("Enter shell command (e.g. lsblk, findmnt, ip addr)...")
+        send_btn = Gtk.Button(label="Run")
+        int_btn = Gtk.Button(label="Ctrl+C")
+        close_btn = Gtk.Button(label="Close")
+        ctrl_row.append(cmd_entry)
+        ctrl_row.append(send_btn)
+        ctrl_row.append(int_btn)
+        ctrl_row.append(close_btn)
+        root.append(ctrl_row)
+        win.set_child(root)
+
+        ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+        master_fd, slave_fd = pty.openpty()
+        os.set_blocking(master_fd, False)
+        argv = command if command else ["/bin/sh", "-i"]
+        proc = subprocess.Popen(
+            argv,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env or os.environ.copy(),
+            start_new_session=True,
+        )
+        os.close(slave_fd)
+
+        def append_text(text: str) -> None:
+            clean = ansi_re.sub("", text).replace("\r\n", "\n").replace("\r", "")
+            end = buf.get_end_iter()
+            buf.insert(end, clean)
+            mark = buf.create_mark(None, buf.get_end_iter(), False)
+            view.scroll_to_mark(mark, 0.0, False, 0.0, 1.0)
+
+        def on_pty_io(_source, _cond) -> bool:
+            try:
+                data = os.read(master_fd, 4096)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not data:
+                return False
+            append_text(data.decode("utf-8", errors="replace"))
+            return True
+
+        watch_id = GLib.io_add_watch(master_fd, GLib.IOCondition.IN | GLib.IOCondition.HUP, on_pty_io)
+
+        def send_cmd(_w=None) -> None:
+            txt = cmd_entry.get_text()
+            cmd_entry.set_text("")
+            try:
+                os.write(master_fd, (txt + "\n").encode("utf-8"))
+            except OSError:
+                pass
+
+        def send_int(_w=None) -> None:
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except OSError:
+                pass
+
+        def cleanup(_w=None) -> bool:
+            GLib.source_remove(watch_id)
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+            return False
+
+        cmd_entry.connect("activate", send_cmd)
+        send_btn.connect("clicked", send_cmd)
+        int_btn.connect("clicked", send_int)
+        close_btn.connect("clicked", lambda _b: win.close())
+        win.connect("close-request", cleanup)
+        win.present()
+        cmd_entry.grab_focus()
 
     def _on_key_pressed(self, _controller, keyval, _keycode, state) -> bool:
         if keyval == Gdk.KEY_F10 and state & Gdk.ModifierType.SHIFT_MASK:
@@ -3479,6 +4203,13 @@ class InstallerWindow(Gtk.ApplicationWindow):
     def _on_tier_toggled(self, button: ChoiceCard, value: str) -> None:
         if button.get_active():
             self.tier_selected = value
+
+    def _on_source_toggled(self, button: ChoiceCard) -> None:
+        if not button.get_active():
+            return
+        self.online_install = button.value == "online"
+        if self._current_page == "review":
+            self._refresh_review()
 
     def _on_password_changed(self, _entry) -> None:
         value = self.password_entry.get_text()
@@ -3600,6 +4331,9 @@ class InstallerWindow(Gtk.ApplicationWindow):
         self.review_values["snapshots"].set_text("Daily" if self.snapshots.get_active() else "Off")
         self.review_values["profiles"].set_text(", ".join(bundles) if bundles else "None")
         self.review_values["packages"].set_text(f"{len(pkg_pairs)} package(s)")
+        self.review_values["source"].set_text(
+            "Online downloads during install" if self.online_install else "Offline - medium only"
+        )
         self.review_values["shell"].set_text(self.shell_seg.get_selected() or "/bin/bash")
         self.review_values["power"].set_text(self.power_seg.get_selected() or "balanced")
         git_bits = [value for value in (self.git_name_entry.get_text(), self.git_email_entry.get_text()) if value]
@@ -3628,6 +4362,10 @@ class InstallerWindow(Gtk.ApplicationWindow):
             nickname=self.nick_entry.get_text(),
             disk=self.selected_disk.path if self.selected_disk else "",
             root_fs=self.fs_seg.get_selected() or "btrfs",
+            root_part=getattr(self, "custom_root_part", ""),
+            esp_part=getattr(self, "custom_esp_part", ""),
+            home_part=getattr(self, "custom_home_part", ""),
+            format_root=getattr(self, "custom_format_root", True),
             timezone=TIMEZONES[tz_idx],
             locale=LOCALES[loc_idx][0],
             username=self.username_entry.get_text(),
@@ -3639,6 +4377,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
             ),
             bundles=bundles,
             pkg_pairs=pkg_pairs,
+            online=self.online_install,
             scheme="prefer-dark" if self.scheme_selected == "dark" else "default",
             accent=self.accent_selected,
             win_layout=":minimize,maximize,close" if self.winbtns_seg.get_selected() == "full" else ":close",
@@ -3693,7 +4432,7 @@ class InstallerWindow(Gtk.ApplicationWindow):
                 Path("/run/myelin-installer-choices.json").write_text(
                     json.dumps(desktop_choices(plan), indent=2), encoding="utf-8"
                 )
-                if plan.pkg_pairs:
+                if plan.pkg_pairs and plan.online:
                     Path("/run/myelin-installer-packages.txt").write_text(
                         "".join(f"{profile}\t{package}\n" for profile, package in plan.pkg_pairs),
                         encoding="utf-8",

@@ -209,6 +209,30 @@ impl PolicyService {
         }
     }
 
+    pub fn from_signing_key_bytes(bytes: &[u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(bytes);
+        let mut capability_key = [0u8; 32];
+        OsRng.fill_bytes(&mut capability_key);
+        Self {
+            capability_key,
+            signing_key,
+            key_protection: KeyProtection::Software,
+            policy_generation: ObjectGeneration::INITIAL,
+            global_epoch: RevocationEpoch::INITIAL,
+            domain_epochs: HashMap::new(),
+            revoked_grants: HashSet::new(),
+        }
+    }
+
+    pub fn signing_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
+    pub fn sign_raw_hex(&self, msg: &[u8]) -> String {
+        let sig = self.signing_key.sign(msg);
+        sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     pub fn verifying_key(&self) -> VerifyingKey {
         self.signing_key.verifying_key()
     }

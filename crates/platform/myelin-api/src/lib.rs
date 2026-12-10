@@ -48,6 +48,17 @@ pub enum PlatformOperation {
     CollectMetrics {
         domain_id: DomainId,
     },
+    QuarantineDomain {
+        domain_id: DomainId,
+    },
+    SnapshotDomain {
+        domain_id: DomainId,
+        label: String,
+    },
+    RestoreDomain {
+        domain_id: DomainId,
+        label: String,
+    },
     ListDomains,
     QueryCommand {
         idempotency_key: String,
@@ -64,8 +75,12 @@ impl PlatformOperation {
             Self::InspectDomain { .. }
             | Self::ReconcileDomain { .. }
             | Self::CollectMetrics { .. } => Some(CapabilityOp::DomainInspect),
-            Self::SuspendDomain { .. } => Some(CapabilityOp::DomainSuspend),
-            Self::ResumeDomain { .. } => Some(CapabilityOp::DomainResume),
+            Self::SuspendDomain { .. } | Self::QuarantineDomain { .. } => {
+                Some(CapabilityOp::DomainSuspend)
+            }
+            Self::ResumeDomain { .. }
+            | Self::SnapshotDomain { .. }
+            | Self::RestoreDomain { .. } => Some(CapabilityOp::DomainResume),
             Self::DestroyDomain { .. } => Some(CapabilityOp::DomainDestroy),
         }
     }
@@ -78,7 +93,10 @@ impl PlatformOperation {
             | Self::ResumeDomain { domain_id, .. }
             | Self::DestroyDomain { domain_id, .. }
             | Self::ReconcileDomain { domain_id }
-            | Self::CollectMetrics { domain_id } => Some(*domain_id),
+            | Self::CollectMetrics { domain_id }
+            | Self::QuarantineDomain { domain_id }
+            | Self::SnapshotDomain { domain_id, .. }
+            | Self::RestoreDomain { domain_id, .. } => Some(*domain_id),
             _ => None,
         }
     }
