@@ -275,6 +275,19 @@ printf '%s:%s\n' "$username" "$user_password" | "$chroot_bin" "$target" /usr/sbi
     fail "Could not set the user password."
 printf 'root:%s\n' "$root_password" | "$chroot_bin" "$target" /usr/sbin/chpasswd ||
     fail "Could not set the root password."
+
+# sudo authenticates with the administrator (root) password given during
+# installation instead of the invoking user's password.
+if [ -f "$target/etc/sudoers" ] && grep -qE '^[@#]includedir /etc/sudoers\.d' "$target/etc/sudoers"; then
+    mkdir -p "$target/etc/sudoers.d"
+    printf '# Authenticate with the administrator (root) password.\nDefaults rootpw\n' \
+        >"$target/etc/sudoers.d/10-myelin-rootpw"
+    chmod 0440 "$target/etc/sudoers.d/10-myelin-rootpw"
+elif [ -f "$target/etc/sudoers" ]; then
+    cp -p "$target/etc/sudoers" "$target/etc/sudoers.myelin-backup"
+    printf '\n# Authenticate with the administrator (root) password.\nDefaults rootpw\n' \
+        >>"$target/etc/sudoers"
+fi
 mkdir -p "$target/var/lib/AccountsService/icons" "$target/var/lib/AccountsService/users"
 python3 - "$target/var/lib/AccountsService/icons/$username" <<'PYAVATAR' 2>/dev/null || :
 import struct, sys, zlib

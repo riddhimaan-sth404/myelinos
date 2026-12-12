@@ -97,7 +97,9 @@ done
 cp "$kernel_dir/vmlinuz" "$iso/boot/vmlinuz"
 cp "$kernel_dir/config" "$iso/boot/kernel-config"
 printf '%s\n' "$kernel" >"$iso/boot/kernel-name"
-netinstall=${MYELIN_NETINSTALL:-1}
+# Bundle the desktop store by default so an installation is fully offline.
+# Set MYELIN_NETINSTALL=1 to strip it and download the desktop at install time.
+netinstall=${MYELIN_NETINSTALL:-0}
 export_flags=(--omit-kernel)
 du_excludes=(--exclude=./sources --exclude=./jhalfs --exclude=./tools)
 if [[ $netinstall == 1 ]]; then
@@ -110,7 +112,14 @@ if [[ $netinstall == 1 ]]; then
         --exclude=./var/lib/myelin/store/generations
     )
     printf '1\n' >"$iso/setup/netinstall"
+    # Minimal GNOME desktop plus the icon theme, cursors, fonts and the
+    # everyday basics. Unknown names only produce a warning during install.
     printf '%s\n' wayland xorg-xwayland gtk4 python-gobject mutter gnome-shell gdm gnome-session gnome-terminal \
+        gnome-backgrounds gnome-control-center nautilus \
+        gnome-text-editor gnome-calculator gnome-disk-utility xdg-desktop-portal-gnome \
+        xdg-desktop-portal-gtk networkmanager wpa_supplicant linux-firmware wireless-regdb \
+        pipewire wireplumber polkit-gnome gnome-keyring firefox \
+        sudo nano less file unzip zip htop git curl wget \
         adwaita-icon-theme adwaita-cursors hicolor-icon-theme librsvg glycin \
         >"$iso/setup/desktop-packages.txt"
     alpm_stage=$stage/alpm-bootstrap
